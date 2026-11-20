@@ -14,8 +14,8 @@ import type { IssueRefStatus } from '../types';
 // link routing are the shared `markdownDoc` helpers, and the comment layer lives
 // in ArtifactDocument (which renders the same tokens and interleaves threads).
 const props = defineProps<{
-  /** Session id — used to resolve relative images to the raw-bytes endpoint and
-   *  to build `artifact:` deep links. */
+  /** Session id — used to resolve relative images to the session's image
+   *  endpoint and to build `artifact:` deep links. */
   id: string;
   /** Repo-relative path of the markdown file (its directory anchors images). */
   path: string;
