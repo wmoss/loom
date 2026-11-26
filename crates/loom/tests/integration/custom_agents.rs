@@ -245,7 +245,9 @@ async fn launch_a_session_with_a_custom_agent() {
         .await
         .unwrap();
     assert_eq!(session["agent_kind"], "noop");
-    // A hookless custom agent is live on launch, not stuck at `launching`.
+    // A hookless custom agent comes up live once provisioning finishes — the
+    // launch request itself returns while the session is still `launching`.
+    let session = crate::fixtures::wait_until_running(&ts, session["id"].as_str().unwrap()).await;
     assert_eq!(session["status"], "running");
 
     // Unknown agents and the retired concierge role are rejected.
