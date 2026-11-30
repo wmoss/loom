@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, ref, watch } from 'vue';
+import { nextTick, ref, watch } from 'vue';
 import {
   decidePermissionRequest,
   getSessionGithubAccess,
@@ -7,6 +7,7 @@ import {
   setSessionGithubAccess,
 } from '../api';
 import type { PermissionRequest, Session, SessionGithubAccess } from '../types';
+import { useDismissablePopover } from '../lib/dismissablePopover';
 
 // The Details popover for the page header. Holds everything low-frequency so it
 // stays out of the always-visible header run, yet reachable from any scroll
@@ -69,35 +70,32 @@ function close(reason: 'escape' | 'outside') {
   emit('close', reason);
 }
 
-// This is a nonmodal popover: a pointer press elsewhere light-dismisses it but
-// is not swallowed, so the outside control still receives the same press. The
-// trigger is exempt because its own click toggles the state.
-function onOutsidePointerDown(event: PointerEvent) {
-  const target = event.target;
-  if (!(target instanceof Element) || panel.value?.contains(target)) return;
-  if (target.closest('[aria-controls="session-details-popover"]')) return;
-  // The model menu is teleported out of the panel so it can grow past the
-  // popover edge. A press on it is still part of this popover.
-  if (target.closest('[data-choice-menu]')) return;
-  close('outside');
-}
+// A nonmodal popover: a pointer press elsewhere light-dismisses it without
+// swallowing the press. The trigger button lives outside this panel (its own
+// click toggles the state), and the model menu is teleported out so it can
+// grow past the popover edge — presses on either still belong to it.
+useDismissablePopover({
+  open: () => props.open,
+  root: () => panel.value,
+  close: () => close('outside'),
+  keepOn: (target) =>
+    Boolean(target.closest('[aria-controls="session-details-popover"]')) ||
+    Boolean(target.closest('[data-choice-menu]')),
+});
 
 watch(
   () => [props.open, props.ws.id] as const,
   async ([open]) => {
-    document.removeEventListener('pointerdown', onOutsidePointerDown, true);
     if (!open) return;
     void loadGithubAccess();
     await nextTick();
     if (!props.open) return;
-    document.addEventListener('pointerdown', onOutsidePointerDown, true);
     const first = panel.value?.querySelector<HTMLElement>(
       'button:not(:disabled), a[href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled)',
     );
     (first ?? panel.value)?.focus();
   },
 );
-onBeforeUnmount(() => document.removeEventListener('pointerdown', onOutsidePointerDown, true));
 </script>
 
 <template>

@@ -353,6 +353,45 @@ test.describe('session detail view', () => {
     await expect(issuePill).toHaveText('Issue —');
   });
 
+  test('autosaves the user-authored notes memo from beside the rename pencil', async ({
+    page,
+    weaver,
+  }) => {
+    const s = await weaver.seedSession({ goal: 'Keep a memo', name: 'notes-task' });
+    await page.goto(`${weaver.baseUrl}/s/${s.id}`);
+
+    const notesButton = page.getByRole('button', { name: 'Session notes' });
+    await notesButton.click();
+    const overlay = page.getByTestId('session-notes-popover');
+    await expect(overlay).toBeVisible();
+    await expect(overlay.getByLabel('Operator memo')).toHaveValue('');
+
+    // Escape closes the nonmodal overlay and returns focus to its trigger.
+    await page.keyboard.press('Escape');
+    await expect(overlay).toHaveCount(0);
+    await expect(notesButton).toBeFocused();
+
+    // Typing autosaves — there is no save button — and the host reloads on
+    // save, so wait for that refresh before the draft is re-read.
+    const reloaded = page.waitForResponse(
+      (response) =>
+        response.request().method() === 'POST' &&
+        new URL(response.url()).pathname === '/api/sessions/get' &&
+        ((response.request().postDataJSON() ?? {}) as { session?: string }).session === s.id,
+    );
+    await notesButton.click();
+    await overlay.getByLabel('Operator memo').fill('remember the staging deploy');
+    await expect
+      .poll(async () => (await weaver.getSession(s.id)).notes)
+      .toBe('remember the staging deploy');
+    await reloaded;
+    await page.keyboard.press('Escape');
+
+    // The saved memo reopens as the draft.
+    await notesButton.click();
+    await expect(overlay.getByLabel('Operator memo')).toHaveValue('remember the staging deploy');
+  });
+
   test('viewing a session acknowledges current attention and later signals can return', async ({
     page,
     weaver,

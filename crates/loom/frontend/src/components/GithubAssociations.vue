@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
+import { computed, nextTick, ref } from 'vue';
 import type { Session } from '../types';
 import { clearSessionGithub, patchIssue, refreshSessionGithub, setSessionGithub } from '../api';
+import { useDismissablePopover } from '../lib/dismissablePopover';
 
 // The two high-frequency GitHub destinations a workstream accumulates: the issue
 // it came from and the PR it produces. A mapped pill is a direct link; its
@@ -125,19 +126,11 @@ async function updateIssue(clear = false) {
 
 // Match the header's Details popover: outside pointer presses light-dismiss
 // without swallowing the target, while Escape closes and restores the trigger.
-function onOutsidePointerDown(event: PointerEvent) {
-  const target = event.target;
-  if (!(target instanceof Element) || root.value?.contains(target)) return;
-  closeEditor();
-}
-
-watch(editor, async (open) => {
-  document.removeEventListener('pointerdown', onOutsidePointerDown, true);
-  if (!open) return;
-  await nextTick();
-  if (editor.value) document.addEventListener('pointerdown', onOutsidePointerDown, true);
+useDismissablePopover({
+  open: computed(() => editor.value !== null),
+  root: () => root.value,
+  close: () => closeEditor(),
 });
-onBeforeUnmount(() => document.removeEventListener('pointerdown', onOutsidePointerDown, true));
 </script>
 
 <template>
