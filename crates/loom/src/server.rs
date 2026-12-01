@@ -18,6 +18,12 @@ use weaver_core::watch as watch_store;
 
 const ACP_REPAIR_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1500);
 
+/// How long a first-ever harness boot holds readiness open for the initial
+/// catalogue probe pass before serving anyway (the probe then continues in
+/// the background). The pass probes every installed harness in parallel, so
+/// this is a total budget, not a per-harness one.
+const CATALOG_BOOT_GATE: std::time::Duration = std::time::Duration::from_secs(60);
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ServerState {
     pub pid: u32,
@@ -173,9 +179,38 @@ pub async fn run(addr: &str) -> Result<()> {
         reconcile_managed_sessions(&state).await;
     }
 
+    // A harness's first ever boot on this database holds readiness open for
+    // its initial catalogue probe, so the picker never serves a blank model
+    // list. Restarts serve the rows a previous boot persisted and never wait;
+    // a harness whose probe never completes waits out the deadline once per
+    // boot until its adapter is fixed or the harness is removed; and a probe
+    // that outlasts the deadline gives up its gate and continues in the
+    // background rather than blocking boot indefinitely.
+    let catalog_boot = if crate::catalog::first_boot_pending(&state.db).await {
+        let credentials = std::env::var(crate::catalog::CREDENTIALS_ENV).ok();
+        std::env::remove_var(crate::catalog::CREDENTIALS_ENV);
+        tracing::info!(
+            limit = ?CATALOG_BOOT_GATE,
+            "first boot: waiting for the initial harness catalogue probe"
+        );
+        if crate::catalog::boot(state.db.clone(), credentials, Some(CATALOG_BOOT_GATE)).await {
+            tracing::info!("harness catalogue ready; serving");
+            CatalogBoot::AlreadyProbed
+        } else {
+            tracing::warn!(
+                limit = ?CATALOG_BOOT_GATE,
+                "the initial harness catalogue probe did not finish in time; \
+                 serving anyway — the probe continues in the background"
+            );
+            CatalogBoot::Full
+        }
+    } else {
+        CatalogBoot::Full
+    };
+
     tracing::info!(addr = %actual, pid = std::process::id(), "loom started");
     println!("loom listening on http://{actual}");
-    let result = serve(state, listener).await;
+    let result = serve_inner(state, listener, catalog_boot).await;
 
     remove_state_if_ours(&path, std::process::id());
     match &result {
@@ -383,7 +418,24 @@ pub async fn reconcile_managed_sessions(state: &AppState) {
     }
 }
 
+/// Which catalogue work `serve_inner` schedules: the full boot (credentials,
+/// probe pass, refresh tick) or just the refresh tick after the server boot
+/// already gated on the probe pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CatalogBoot {
+    Full,
+    AlreadyProbed,
+}
+
 pub async fn serve(state: AppState, listener: TcpListener) -> Result<()> {
+    serve_inner(state, listener, CatalogBoot::Full).await
+}
+
+async fn serve_inner(
+    state: AppState,
+    listener: TcpListener,
+    catalog_boot: CatalogBoot,
+) -> Result<()> {
     // The Opencode credential payload is a boot input. Take it out of the
     // process environment before any task or child process can inherit it;
     // provisioning receives the value explicitly.
@@ -396,12 +448,22 @@ pub async fn serve(state: AppState, listener: TcpListener) -> Result<()> {
         Ok(_) => tracing::debug!("machine-local token ready"),
         Err(e) => tracing::warn!("could not prepare the machine-local token: {e}"),
     }
-    // Discover each installed harness's models in the background. Serving and
-    // launch never wait on this; the picker reads whatever rows already exist.
-    weaver_core::spawn_boxed(Box::pin(crate::catalog::run(
-        state.db.clone(),
-        opencode_credentials,
-    )));
+    // Catalogue maintenance in the background. A restart (rows exist for
+    // every installed harness) is here: the picker reads whatever rows the
+    // previous boot persisted. The one thing that never enters this spawn is
+    // a first-ever probe — the server boot awaited that under its gate, and
+    // only the refresh tick remains.
+    match catalog_boot {
+        CatalogBoot::Full => {
+            weaver_core::spawn_boxed(Box::pin(crate::catalog::run(
+                state.db.clone(),
+                opencode_credentials,
+            )));
+        }
+        CatalogBoot::AlreadyProbed => {
+            weaver_core::spawn_boxed(Box::pin(crate::catalog::maintain(state.db.clone())));
+        }
+    }
     weaver_core::spawn_boxed(Box::pin(monitor::run(state.clone())));
     weaver_core::spawn_boxed(Box::pin(repair_acp_sessions_loop(state.clone())));
     weaver_core::spawn_boxed(Box::pin(reap_expired_github_authorizations(state.clone())));

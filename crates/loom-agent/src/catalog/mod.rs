@@ -91,7 +91,25 @@ pub async fn apply_stored(
         .collect();
 }
 
-pub async fn run(db: Db, opencode_credentials: Option<String>) {
+/// Whether the server's first boot should hold readiness open for the
+/// initial probe pass (an installed harness has never been catalogued).
+pub use reconcile::first_boot_pending;
+
+/// The boot portion of background catalogue maintenance: the credential
+/// import, then the first probe pass. Split from [`run`] so the server can
+/// await it under a deadline on a harness's first ever boot, before it
+/// declares readiness.
+///
+/// The Opencode credential import is awaited without a deadline: it is
+/// internally bounded per CLI call and its restore path is not safe to
+/// cancel. Only the probe pass runs under `pass_deadline` — probe requests
+/// time out on their own and the pass can be cancelled and retried by the
+/// background loop. Returns whether the pass finished within the deadline.
+pub async fn boot(
+    db: Db,
+    opencode_credentials: Option<String>,
+    pass_deadline: Option<std::time::Duration>,
+) -> bool {
     // Credentials first: the boot pass below probes Opencode, and the probe
     // must see whatever the operator declared for this boot. The catalogue
     // switch also gates provisioning, so a test server never reaches a
@@ -99,7 +117,36 @@ pub async fn run(db: Db, opencode_credentials: Option<String>) {
     if !reconcile::disabled() {
         provision::import_opencode_credentials(&db, opencode_credentials.as_deref()).await;
     }
-    reconcile::run(db).await;
+    if reconcile::disabled() {
+        return true;
+    }
+    match pass_deadline {
+        None => {
+            let _ = reconcile::pass(&db, reconcile::Trigger::Boot).await;
+            true
+        }
+        Some(deadline) => {
+            tokio::time::timeout(deadline, reconcile::pass(&db, reconcile::Trigger::Boot))
+                .await
+                .is_ok()
+        }
+    }
+}
+
+/// The recurring half of catalogue maintenance, for a server that already
+/// awaited [`boot`].
+pub async fn maintain(db: Db) {
+    reconcile::tick_loop(db).await;
+}
+
+/// Background catalogue maintenance: [`boot`], then [`maintain`]. The
+/// caller spawns this and returns.
+pub async fn run(db: Db, opencode_credentials: Option<String>) {
+    if reconcile::disabled() {
+        return;
+    }
+    boot(db.clone(), opencode_credentials, None).await;
+    maintain(db).await;
 }
 
 #[cfg(test)]

@@ -194,16 +194,10 @@ fn models_to_fetch(
 }
 
 pub async fn credential_fingerprint(db: &Db, harness: &str) -> String {
-    let keys: &[&str] = match harness {
-        "cursor-agent" => &["CURSOR_API_KEY", "CURSOR_AUTH_TOKEN"],
-        // A credential rotation is applied by the boot import and by the
-        // per-pass list/prune; the payload itself is stripped from the
-        // environment before this runs, so it cannot be fingerprinted here.
-        "opencode" => &["OPENCODE_CONFIG_CONTENT"],
-        "claude" => &["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"],
-        "codex" => &["OPENAI_API_KEY"],
-        _ => &[],
+    let Some(builtin) = crate::harnesses::builtin_for_id(harness) else {
+        return String::new();
     };
+    let keys: &[&str] = builtin.credential_names();
     let stored = crate::agent_env::pairs(db).await.unwrap_or_default();
     let mut material = String::new();
     for key in keys {
@@ -227,21 +221,59 @@ fn hex_sha256(bytes: &[u8]) -> String {
     hex::encode(digest)
 }
 
-/// Background catalogue maintenance. Never blocks serving or launch: the
-/// caller spawns this and returns.
-pub async fn run(db: Db) {
-    if disabled() {
-        return;
-    }
-    if let Err(error) = pass(&db, Trigger::Boot).await {
-        tracing::warn!(%error, "catalogue boot reconcile failed");
-    }
+/// The recurring refresh: one probe pass every 24 hours, forever. The boot
+/// pass is not here — `catalog::run` composes it ahead of this loop, and the
+/// server boot awaits it under its gate on a harness's first ever boot (see
+/// `catalog::boot`).
+pub(crate) async fn tick_loop(db: Db) {
+    let mut interval = tokio::time::interval(Duration::from_secs(24 * 60 * 60));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Consume the interval's immediate first tick; the boot pass just ran.
+    interval.tick().await;
     loop {
-        tokio::time::sleep(Duration::from_secs(24 * 60 * 60)).await;
-        if let Err(error) = pass(&db, Trigger::Tick).await {
-            tracing::warn!(%error, "catalogue refresh tick failed");
+        interval.tick().await;
+        let _ = pass(&db, Trigger::Tick).await;
+    }
+}
+
+/// Whether the server's first boot should hold readiness open for the initial
+/// probe pass: an installed harness has no catalogue rows on this database
+/// yet. A harness whose probe once landed serves its persisted rows with no
+/// wait on every later boot; one whose probe never completes (an adapter hung
+/// on interactive auth, say) waits out the deadline once per boot until its
+/// adapter is fixed or the harness is removed. A disabled catalogue never
+/// gates — nothing would ever write the rows, so waiting could only burn the
+/// whole deadline — and an unreadable store fails the same way: boot fast and
+/// let the probe path surface the error.
+pub async fn first_boot_pending(db: &Db) -> bool {
+    if disabled() {
+        return false;
+    }
+    let harnesses = installed_harnesses().await;
+    any_harness_unprobed(db, &harnesses).await
+}
+
+/// Whether any named harness has never been catalogued. Split from
+/// [`first_boot_pending`] so the decision is testable without installed
+/// harnesses on the machine.
+async fn any_harness_unprobed(db: &Db, harnesses: &[String]) -> bool {
+    for kind in harnesses {
+        match store::list(db, kind).await {
+            Ok(rows) if rows.is_empty() => return true,
+            Ok(_) => {}
+            Err(error) => {
+                // An unreadable store would never fill either; boot fast and
+                // let the probe path surface the error.
+                tracing::warn!(
+                    %error,
+                    harness = %kind,
+                    "could not read the catalogue to decide first boot"
+                );
+                return false;
+            }
         }
     }
+    false
 }
 
 /// `LOOM_CATALOG_DISABLED` turns off every catalogue probe. The integration
@@ -270,9 +302,24 @@ pub fn spawn_refresh(db: Db, harness: Option<String>, trigger: Trigger) -> bool 
     true
 }
 
-async fn pass(db: &Db, trigger: Trigger) -> Result<()> {
-    for harness in installed_harnesses().await {
-        if let Err(error) = reconcile_harness(db, &harness, None, trigger).await {
+/// One probe pass over the installed harnesses, in parallel: each probe is
+/// an independent adapter process writing its own harness's rows, and a slow
+/// harness must not starve the others — least of all under the server's
+/// first-boot gate, whose deadline is a total budget, not per harness.
+pub(crate) async fn pass(db: &Db, trigger: Trigger) -> Result<()> {
+    let results =
+        futures::future::join_all(installed_harnesses().await.into_iter().map(|harness| {
+            let db = db.clone();
+            async move {
+                (
+                    harness.clone(),
+                    reconcile_harness(&db, &harness, None, trigger).await,
+                )
+            }
+        }))
+        .await;
+    for (harness, result) in results {
+        if let Err(error) = result {
             tracing::warn!(harness = %harness, %error, "catalogue reconcile failed");
         }
     }
@@ -455,6 +502,33 @@ mod tests {
     use crate::acp::probe::{Handshake, ListedModel, ScriptedSession};
     use serde_json::json;
     use std::collections::HashMap;
+
+    /// The first-boot gate decision: a harness that has never been probed on
+    /// this database keeps the server's readiness open; one with rows — and
+    /// any empty harness list — lets it serve immediately.
+    #[tokio::test]
+    async fn first_boot_gates_only_on_a_never_probed_harness() {
+        let db = crate::db::connect_in_memory().await.unwrap();
+        assert!(
+            !any_harness_unprobed(&db, &[]).await,
+            "nothing installed can never gate"
+        );
+        assert!(
+            any_harness_unprobed(&db, &["codex".to_string()]).await,
+            "a harness with no rows gates first boot"
+        );
+        store::note_listed(&db, "codex", "gpt-fresh", "Fresh")
+            .await
+            .unwrap();
+        assert!(
+            !any_harness_unprobed(&db, &["codex".to_string()]).await,
+            "persisted rows from a previous boot serve immediately"
+        );
+        assert!(
+            any_harness_unprobed(&db, &["codex".to_string(), "claude".to_string()]).await,
+            "one never-probed harness is enough to gate"
+        );
+    }
 
     fn fetched(version: &str) -> store::CatalogRow {
         store::CatalogRow {

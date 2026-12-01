@@ -221,6 +221,11 @@ const LOOM_MIGRATIONS: &[(i64, &str, &str)] = &[
         "unarchived-sessions",
         include_str!("../migrations/0043_unarchived_sessions.sql"),
     ),
+    (
+        44,
+        "input-request-id-text",
+        include_str!("../migrations/0044_input_request_id_text.sql"),
+    ),
 ];
 
 const LOOM_STREAM: Stream = Stream::new("loom_schema_migrations", LOOM_MIGRATIONS);
@@ -462,6 +467,48 @@ mod tests {
             sqlx::raw_sql(migration).execute(db).await.unwrap();
             LOOM_STREAM.stamp(db, *version, name).await.unwrap();
         }
+    }
+
+    /// A delivery in flight across the 0044 upgrade keeps its legacy numeric
+    /// request id, so the replayed response (whose id renders bare on the wire)
+    /// still matches and the reattached task settles the delivery.
+    #[tokio::test]
+    async fn input_request_id_converts_legacy_ids_in_place() {
+        let db = core_connect_in_memory().await.unwrap();
+        migrate_through(&db, 41).await;
+        insert_branch(&db, "upgrade-branch").await;
+        sqlx::query(
+            "INSERT INTO conversation_inbox
+                (delivery_key, branch_id, preferred_session_id, claimed_session_id,
+                 payload, state, source_session_id, interrupt_at,
+                 input_request_id, input_turn, input_method)
+             VALUES ('agent:upgrade', 'upgrade-branch', 'upgrade', 'upgrade',
+                     'review ready', 'delivering', 'child', '2026-10-15T21:19:31.529Z',
+                     7, 3, 'session/prompt')",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        LOOM_STREAM.apply_pending(&db).await.unwrap();
+
+        let (kind, value): (String, String) = sqlx::query_as(
+            "SELECT typeof(input_request_id), input_request_id
+                 FROM conversation_inbox WHERE delivery_key = 'agent:upgrade'",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(kind, "text", "the column holds text now");
+        assert_eq!(value, "7", "the legacy id converts, not drops");
+
+        // And the recovery read still finds it.
+        let item = crate::conversation_inbox::pending_input_delivery(&db, "upgrade")
+            .await
+            .unwrap()
+            .expect("the delivery is still recognizable");
+        assert_eq!(item.input_request_id.as_deref(), Some("7"));
+        assert_eq!(item.input_turn, Some(3));
+        assert_eq!(item.input_method.as_deref(), Some("session/prompt"));
     }
 
     #[tokio::test]
