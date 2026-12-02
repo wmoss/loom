@@ -3938,6 +3938,56 @@ async fn prompt_forwards_validated_file_resources() {
     }));
 }
 
+/// An adapter that streams a burst of prose and dies without answering the
+/// prompt: every chunk must reach the journal before the task ends the turn
+/// on the agent's exit. The bridge's end-of-stream sentinel is what orders
+/// that drain — a task that exited on the transport's EOF alone would lose
+/// whatever still sat between the pump and the journal.
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_adapter_exit_mid_burst_journals_every_trailing_frame() {
+    let ts = TestServer::start().await;
+    let id = "acp-burst-exit";
+    start_new(&ts, id, None, None).await;
+
+    ts.client
+        .post(
+            "/api/sessions/prompt/create",
+            json!({ "text": "burstexit:8|say:never", "session": id }),
+        )
+        .await
+        .unwrap();
+
+    // The task ends the turn on the agent's exit; the turn-end block proves
+    // the task observed the exit at all.
+    poll_chat(&ts, id, Duration::from_secs(10), |blocks| {
+        blocks.iter().any(|block| block["kind"] == "turn_end")
+    })
+    .await;
+
+    let chat = ts
+        .client
+        .post("/api/sessions/chat", json!({ "session": id }))
+        .await
+        .unwrap();
+    let blocks = chat["blocks"].as_array().unwrap();
+    let burst = blocks
+        .iter()
+        .find(|block| block["kind"] == "agent_message")
+        .expect("the burst's prose reached the journal");
+    assert_eq!(
+        burst["payload"]["text"].as_str().unwrap(),
+        "burst-0 burst-1 burst-2 burst-3 burst-4 burst-5 burst-6 burst-7 ",
+        "every trailing frame was journaled before the task ended"
+    );
+    assert!(
+        blocks
+            .iter()
+            .any(|block| block["kind"] == "turn_end" && block["payload"]["stop_reason"] == "error"),
+        "the agent's exit settled the live turn as an error"
+    );
+}
+
 /// 5. Crash recovery: stop the loom-side task mid-turn, re-attach, and the
 ///    replayed frames re-ingest with no duplicate blocks and an advanced cursor.
 #[serial]

@@ -15,11 +15,14 @@
 //! hands. The child's exit is surfaced both as incoming EOF (which ends the
 //! connection) and as a status the owner can read after the fact.
 //!
-//! One class of frame cannot ride the transport: a spool-replayed response to
-//! a request the *previous* loom process sent. The crate drops responses it
-//! has no registered awaiter for, which would lose turn settlement across a
-//! restart — so responses whose ids the owner registered at attach time are
-//! diverted out of the transport and delivered with their seq intact.
+//! The crate drops two classes of line before dispatch — a response whose id
+//! has no registered awaiter (a spool-replayed answer to a request the
+//! *previous* loom process sent), and a line that is not valid JSON — and
+//! either drop would strand the frame's seq and desync every later pairing.
+//! The bridge rewrites both as synthetic notifications that ride the ordinary
+//! pipeline, and appends one final end-of-stream sentinel at EOF: the task
+//! can only exit *because of* a frame ordered last, which is the
+//! drain-before-exit guarantee.
 
 use std::collections::{HashSet, VecDeque};
 use std::io;
@@ -54,11 +57,27 @@ impl SeqQueue {
 }
 
 /// The method name carrying a response line diverted from the transport
-/// because its id belongs to a request a previous process sent: the crate
-/// drops responses it has no awaiter for, so such a line is rewritten as this
-/// (never-real) notification and rides the ordinary pipeline — same order,
-/// same per-frame done gate — and the dispatch handler unwraps it.
+/// because its id does not belong to a request this connection sent: the
+/// crate drops such responses with no registered awaiter ("no subscriber
+/// found"), which would strand the frame's seq and desync every later
+/// pairing, so the line is rewritten as this (never-real) notification and
+/// rides the ordinary pipeline — same order, same per-frame done gate — and
+/// the dispatch handler unwraps it.
 pub(crate) const DIVERTED_RESPONSE: &str = "_loom/diverted_response";
+
+/// The method name carrying the end-of-stream sentinel: the last line the
+/// incoming stream yields before EOF. It rides the same ordered pipeline as
+/// every real frame, so the task can only observe it after every preceding
+/// frame's journal handling has completed — the drain-before-exit guarantee.
+/// A side signal fired at EOF would race: the crate's transport pump drains
+/// its line stream into an unbounded channel well ahead of the dispatch
+/// loop, so pump-EOF says nothing about what the task has processed.
+pub(crate) const RELAY_ENDED: &str = "_loom/relay_ended";
+
+/// The method name carrying a line the relay emitted that is not valid JSON.
+/// The crate would drop it before dispatch and strand its seq; rewritten as
+/// this notification it still pops one, and the handler ignores it.
+pub(crate) const UNPARSED: &str = "_loom/unparsed";
 
 /// The canonical key for a JSON-RPC id, used both for loom's pending-request
 /// maps and for the ids the bridge diverts.
@@ -67,6 +86,16 @@ pub(crate) fn relay_id_key(id: &Value) -> String {
         Value::String(s) => s.clone(),
         other => other.to_string(),
     }
+}
+
+/// Wrap a payload as the synthetic notification `method`.
+fn wrapped_notification(method: &str, params: Value) -> String {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": method,
+        "params": params,
+    })
+    .to_string()
 }
 
 /// Owner-side handle onto one bridged relay.
@@ -78,16 +107,6 @@ pub(crate) struct RelayBridge {
     pub(crate) seqs: Arc<SeqQueue>,
     /// The adapter child's exit status, once observed.
     pub(crate) exit_status: Arc<Mutex<Option<Option<i32>>>>,
-    /// Response ids sent by a previous process whose spool-replayed responses
-    /// must still reach the session task. Register before the connection
-    /// starts consuming frames.
-    pub(crate) replay_responses: Arc<Mutex<HashSet<String>>>,
-    /// Fires once the incoming stream ends (eviction, EOF, or agent exit)
-    /// and the last dispatched frame has been processed: the dispatch handler
-    /// holds the frames channel open for as long as the connection lives, so
-    /// channel closure alone would never signal the task that no further
-    /// frame can arrive.
-    pub(crate) ended: tokio_mpsc::Receiver<()>,
 }
 
 impl RelayBridge {
@@ -96,15 +115,6 @@ impl RelayBridge {
         self.ack_tx
             .send(seq)
             .map_err(|_| anyhow!("the ACP relay bridge is closed"))
-    }
-
-    /// Register a response id whose spool replay must reach the task even
-    /// though this connection never sent the request.
-    pub(crate) fn expect_replay_response(&self, id: &Value) {
-        self.replay_responses
-            .lock()
-            .unwrap()
-            .insert(relay_id_key(id));
     }
 }
 
@@ -116,25 +126,25 @@ impl RelayBridge {
 pub(crate) fn bridge(relay: RelayStream) -> (RelayBridge, Lines<Outgoing, Incoming>, BridgeDriver) {
     let seqs = Arc::new(SeqQueue::default());
     let exit_status = Arc::new(Mutex::new(None));
-    let replay_responses = Arc::new(Mutex::new(HashSet::new()));
+    let live_requests = Arc::new(Mutex::new(HashSet::new()));
     let (incoming_tx, incoming_rx) = futures_mpsc::channel::<io::Result<String>>(32);
     let (write_tx, write_rx) = tokio_mpsc::unbounded_channel::<String>();
     let (ack_tx, ack_rx) = tokio_mpsc::unbounded_channel::<u64>();
 
-    let (ended_tx, ended) = tokio_mpsc::channel(1);
     let bridge = RelayBridge {
         ack_tx: ack_tx.clone(),
         seqs: seqs.clone(),
         exit_status: exit_status.clone(),
-        replay_responses: replay_responses.clone(),
-        ended,
     };
     let transport = Lines::new(
-        Outgoing { tx: write_tx },
+        Outgoing {
+            tx: write_tx,
+            live: live_requests.clone(),
+        },
         Incoming {
             rx: incoming_rx,
-            expected: replay_responses,
-            ended_tx: Some(ended_tx),
+            live: live_requests,
+            sentinel_sent: false,
         },
     );
     let driver = BridgeDriver {
@@ -198,9 +208,13 @@ impl BridgeDriver {
     }
 }
 
-/// The transport's outgoing half: lines loom authored.
+/// The transport's outgoing half: lines loom authored. Every request line
+/// noted here marks its id live, so the incoming half can tell a response
+/// that belongs to this connection (route it) from one that belongs to a
+/// previous process (divert it) — no caller-side bookkeeping.
 pub(crate) struct Outgoing {
     tx: tokio_mpsc::UnboundedSender<String>,
+    live: Arc<Mutex<HashSet<String>>>,
 }
 
 impl futures::Sink<String> for Outgoing {
@@ -214,6 +228,9 @@ impl futures::Sink<String> for Outgoing {
     }
 
     fn start_send(self: std::pin::Pin<&mut Self>, item: String) -> Result<(), Self::Error> {
+        if let Some(id) = outgoing_request_id(&item) {
+            self.live.lock().unwrap().insert(id);
+        }
         self.tx.send(item).map_err(|_| {
             io::Error::new(io::ErrorKind::BrokenPipe, "the ACP relay bridge is closed")
         })
@@ -238,9 +255,10 @@ impl futures::Sink<String> for Outgoing {
 /// pre-crash responses diverted to the session task.
 pub(crate) struct Incoming {
     rx: futures_mpsc::Receiver<io::Result<String>>,
-    expected: Arc<Mutex<HashSet<String>>>,
-    /// Fired at EOF, after which no further frame can arrive.
-    ended_tx: Option<tokio_mpsc::Sender<()>>,
+    /// Request ids this connection published; see [`RelayBridge::live_requests`].
+    live: Arc<Mutex<HashSet<String>>>,
+    /// Whether the end-of-stream sentinel has been emitted.
+    sentinel_sent: bool,
 }
 
 impl futures::Stream for Incoming {
@@ -253,21 +271,31 @@ impl futures::Stream for Incoming {
         let this = self.get_mut();
         match this.rx.poll_next_unpin(cx) {
             std::task::Poll::Ready(Some(Ok(line))) => {
-                if let Some(diverted) = this.divert_if_expected(&line) {
+                if let Some(diverted) = this.rewrite_if_unroutable(&line) {
                     return std::task::Poll::Ready(Some(Ok(diverted)));
                 }
                 std::task::Poll::Ready(Some(Ok(line)))
             }
             std::task::Poll::Ready(Some(Err(error))) => std::task::Poll::Ready(Some(Err(error))),
             std::task::Poll::Ready(None) => {
-                // EOF. The crate's actor processes one message fully
-                // before polling again, so every frame has been handed to
-                // the dispatch handler and its journal handling is
-                // complete: tell the task no further frame can arrive.
-                if let Some(ended_tx) = this.ended_tx.take() {
-                    let _ = ended_tx.try_send(());
+                // The relay stream ended. Emit the end-of-stream sentinel as
+                // the last line before EOF: it rides the same ordered
+                // pipeline as every real frame, so the task observes it only
+                // after every preceding frame's journal handling has
+                // completed — the drain-before-exit guarantee. (The crate's
+                // transport pump drains this stream into an unbounded
+                // channel well ahead of the dispatch loop, so this poll
+                // reaching EOF says nothing about what the task has seen;
+                // the sentinel, not this moment, is the task's exit signal.)
+                if this.sentinel_sent {
+                    std::task::Poll::Ready(None)
+                } else {
+                    this.sentinel_sent = true;
+                    std::task::Poll::Ready(Some(Ok(wrapped_notification(
+                        RELAY_ENDED,
+                        serde_json::json!({}),
+                    ))))
                 }
-                std::task::Poll::Ready(None)
             }
             std::task::Poll::Pending => std::task::Poll::Pending,
         }
@@ -275,28 +303,43 @@ impl futures::Stream for Incoming {
 }
 
 impl Incoming {
-    /// A response whose id a previous process sent is rewritten as a
-    /// [`DIVERTED_RESPONSE`] notification: the crate drops responses it has
-    /// no awaiter for, which would lose turn settlement across a restart.
-    /// The rewrite keeps the frame on the ordinary pipeline — one line, one
-    /// dispatched message, one seq popped by the handler — so ordering and
-    /// the done gate are exactly those of a live frame.
-    fn divert_if_expected(&self, line: &str) -> Option<String> {
+    /// Rewrite a line the crate would drop before dispatch, stranding the
+    /// seq the driver pushed for it and desyncing every later pairing:
+    ///
+    /// - not valid JSON — retained here as an [`UNPARSED`] notification the
+    ///   handler ignores, keeping one line → one dispatched message → one
+    ///   popped seq;
+    /// - a response whose id is not one this connection published — a
+    ///   spool-replayed answer to a request a previous process sent, which
+    ///   the crate would drop with no registered awaiter. Rewritten as a
+    ///   [`DIVERTED_RESPONSE`] notification the handler unwraps, the turn
+    ///   settlement it carries survives the restart.
+    ///
+    /// Responses to live requests pass through untouched and route to their
+    /// awaiters normally; requests and notifications always pass through.
+    fn rewrite_if_unroutable(&self, line: &str) -> Option<String> {
         let Ok(value) = serde_json::from_str::<Value>(line) else {
-            return None;
+            return Some(wrapped_notification(UNPARSED, serde_json::json!({})));
         };
         let id = value.get("id")?;
         if value.get("method").is_some() {
             return None;
         }
-        if !self.expected.lock().unwrap().contains(&relay_id_key(id)) {
+        let mut live = self.live.lock().unwrap();
+        if live.remove(&relay_id_key(id)) {
+            // A response to a request this connection sent; the id is spent.
             return None;
         }
-        let wrapped = serde_json::json!({
-            "jsonrpc": "2.0",
-            "method": DIVERTED_RESPONSE,
-            "params": value,
-        });
-        Some(wrapped.to_string())
+        drop(live);
+        Some(wrapped_notification(DIVERTED_RESPONSE, value))
     }
+}
+
+/// The canonical key of a request line's id, if `line` is a request at all.
+fn outgoing_request_id(line: &str) -> Option<String> {
+    let value = serde_json::from_str::<Value>(line).ok()?;
+    if value.get("method").is_none() || value.get("id").is_none() {
+        return None;
+    }
+    Some(relay_id_key(value.get("id")?))
 }

@@ -103,7 +103,6 @@ const CANCEL_SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
 const GOAL_TURN_GRACE: Duration = crate::conversation_inbox::NORMAL_INTERRUPT_DELAY;
 
 /// Whether an adapter's setup error is the transient "not ready yet" class.
-/// Whether an adapter's setup error is the transient "not ready yet" class.
 /// A builtin consults its harness descriptor; a custom adapter command may
 /// still be the claude adapter under an operator's name, so its setup-error
 /// class applies as the fallback.
@@ -966,15 +965,19 @@ enum FrameMessage {
         params: Value,
     },
     /// A response to one of this connection's requests, or — replayed from a
-    /// previous process — to a pre-crash request the bridge diverted. A live
-    /// response carries the router that wakes its awaiter; the raw result
-    /// keeps the peer's error verbatim (harnesses classify setup failures by
-    /// markers in its `data`).
+    /// previous process — to a request the bridge diverted. A live response
+    /// carries the router that wakes its awaiter; the raw result keeps the
+    /// peer's error verbatim (harnesses classify setup failures by markers
+    /// in its `data`).
     Response {
         id: Value,
         raw: Result<Value, agent_client_protocol::Error>,
         router: Option<ResponseRouter<Value>>,
     },
+    /// The bridge's end-of-stream sentinel: the last frame the pipeline can
+    /// deliver. Reaching it proves every preceding frame's journal handling
+    /// completed, so the task may end itself without losing trailing frames.
+    Ended,
 }
 
 /// A response held until its turn settles (steering/queueing deferrals). Its
@@ -1607,9 +1610,11 @@ pub async fn start_handoff(
 /// drains. The handler forwards every accepted message to the channel and
 /// holds the event loop until the task signals `done`, so the task processes
 /// frames strictly one at a time — the same serial ordering the relay-pump
-/// loop had. A spool-replayed response to a request the *previous* process
-/// sent rides the same pipeline rewritten as a notification the handler
-/// unwraps, because the crate drops responses it has no awaiter for.
+/// loop had. The bridge rewrites what the crate would drop before dispatch
+/// (a spool-replayed response to a request the *previous* process sent, an
+/// unparsable line) into synthetic notifications riding the same pipeline,
+/// and appends an end-of-stream sentinel at EOF — the frame the task ends
+/// itself on, which is what guarantees every earlier frame was processed.
 struct SessionConnection {
     bridge: relay::RelayBridge,
     driver: relay::BridgeDriver,
@@ -1647,11 +1652,21 @@ impl SessionHandler {
                 }
             }
             Dispatch::Notification(notification) => {
-                // A pre-crash response the bridge rewrote so it survives the
-                // crate (which drops responses with no awaiter): unwrap the
-                // original response. Its router is gone — no awaiter exists —
-                // so only the raw pair reaches the task.
-                if notification.method == relay::DIVERTED_RESPONSE {
+                // A line the bridge rewrote because the crate would drop it
+                // before dispatch. The end-of-stream sentinel ends the task;
+                // the diverted response carries turn settlement for a request
+                // a previous process sent (its router is gone — no awaiter
+                // exists — so only the raw pair reaches the task); an
+                // unparsable line is dropped on the floor, its seq already
+                // consumed.
+                if notification.method == relay::RELAY_ENDED {
+                    FrameMessage::Ended
+                } else if notification.method == relay::UNPARSED {
+                    FrameMessage::Notification {
+                        method: notification.method,
+                        params: Value::Null,
+                    }
+                } else if notification.method == relay::DIVERTED_RESPONSE {
                     let params = notification.params;
                     let id = params.get("id").cloned().unwrap_or(Value::Null);
                     let raw = match (params.get("result"), params.get("error")) {
@@ -1929,12 +1944,9 @@ pub async fn attach(state: &AcpCtx, session_id: &str) -> Result<()> {
     let connection = session_connection(stream);
 
     // Responses to requests the previous process sent replay from the spool;
-    // the crate drops responses it has no awaiter for, so register their ids
-    // before the connection starts consuming frames.
-    for id in pre_crash_response_ids(state, &session).await {
-        connection.bridge.expect_replay_response(&id);
-    }
-
+    // the bridge diverts every response whose id is not one this connection
+    // published, so their turn settlement survives the crate's
+    // no-awaiter drop without any up-front registration.
     let (events_tx, _) = broadcast::channel(256);
     let (cmd_tx, cmd_rx) = mpsc::channel(64);
     let (started_tx, started_rx) = oneshot::channel::<Result<()>>();
@@ -1977,28 +1989,6 @@ pub async fn attach(state: &AcpCtx, session_id: &str) -> Result<()> {
     started_rx
         .await
         .map_err(|_| anyhow!("the ACP connection ended during recovery"))?
-}
-
-/// The response ids a crashed process may still have in flight: the prompt it
-/// dispatched durably (`sessions.acp_inflight.prompt_id`) and any protected
-/// inbox delivery it recorded.
-async fn pre_crash_response_ids(state: &AcpCtx, session: &session::Session) -> Vec<Value> {
-    let mut ids = Vec::new();
-    if let Some(raw) = session.acp_inflight.as_deref() {
-        if let Ok(value) = serde_json::from_str::<Value>(raw) {
-            if let Some(prompt_id) = value.get("prompt_id").and_then(Value::as_str) {
-                ids.push(Value::String(prompt_id.to_string()));
-            }
-        }
-    }
-    if let Ok(Some(delivery)) =
-        crate::conversation_inbox::pending_input_delivery(&state.db, &session.id).await
-    {
-        if let Some(request_id) = delivery.input_request_id {
-            ids.push(Value::String(request_id));
-        }
-    }
-    ids
 }
 
 // ---------------------------------------------------------------------------
@@ -2556,7 +2546,10 @@ impl Task {
             .unwrap_or(false);
         let inflight = inflight_value.as_ref().and_then(|v| {
             Some((
-                v.get("prompt_id")?.as_str()?.to_string(),
+                // A pre-migration binary wrote the id as a JSON number
+                // (its u64 counter); a crash in that upgrade window must
+                // still recover its live turn.
+                json_id_string(v.get("prompt_id")?)?,
                 v.get("turn")?.as_i64()?,
             ))
         });
@@ -3028,6 +3021,10 @@ impl Task {
                 }
                 frame = self.frames.recv() => match frame {
                     Some(frame) => {
+                        if matches!(frame.message, FrameMessage::Ended) {
+                            let _ = frame.done.send(());
+                            bail!("relay closed during handshake");
+                        }
                         self.process_frame(frame).await;
                         if self.journal_replay_needed() {
                             bail!("journal replay is needed");
@@ -3035,10 +3032,6 @@ impl Task {
                         let _ = self.maybe_ack().await;
                     }
                     None => bail!("relay closed during handshake"),
-                },
-                ended = self.bridge.ended.recv() => {
-                    let _ = ended;
-                    bail!("relay closed during handshake");
                 },
                 cmd = cmd_rx.recv() => match cmd {
                     Some(cmd) => self.on_setup_command(cmd).await,
@@ -3125,6 +3118,16 @@ impl Task {
             tokio::select! {
                 frame = self.frames.recv() => match frame {
                     Some(frame) => {
+                        if matches!(frame.message, FrameMessage::Ended) {
+                            // The pipeline's last frame: everything before it
+                            // is journaled, and nothing can arrive after it.
+                            let _ = frame.done.send(());
+                            let status = *self.bridge.exit_status.lock().unwrap();
+                            break match status {
+                                Some(status) => TaskStopReason::AgentExit { status },
+                                None => TaskStopReason::RelayClosed,
+                            };
+                        }
                         self.touch_activity(frame.seq).await;
                         self.process_frame(frame).await;
                         if self.journal_replay_needed() {
@@ -3135,20 +3138,6 @@ impl Task {
                         Some(status) => break TaskStopReason::AgentExit { status },
                         None => break TaskStopReason::RelayClosed,
                     },
-                },
-                // The relay stream ended and the incoming pipeline drained:
-                // every journaled frame is processed, and no further frame
-                // can arrive. The frames channel itself stays open for as
-                // long as the connection lives, so this signal — not
-                // channel closure — is how the task observes the end.
-                ended = self.bridge.ended.recv() => match ended {
-                    Some(()) | None => {
-                        let status = *self.bridge.exit_status.lock().unwrap();
-                        break match status {
-                            Some(status) => TaskStopReason::AgentExit { status },
-                            None => TaskStopReason::RelayClosed,
-                        };
-                    }
                 },
                 cmd = cmd_rx.recv() => match cmd {
                     Some(Command::PrepareHandoff { reply }) => {
@@ -3230,6 +3219,18 @@ impl Task {
             reason = ?stop_reason,
             "acp task stopped"
         );
+        // Dropping a published request's awaiter asks the peer to cancel the
+        // still-outstanding request, and some exits must not: a journal
+        // failure detaches precisely so the relay's backlog survives for
+        // Adopt to replay, and a cancel sent here would tell a healthy
+        // adapter to abandon the turn that replay is meant to settle. The
+        // responses no longer matter to this process, so leak the awaiters
+        // rather than let their drops speak — a handful of futures that die
+        // with the process anyway.
+        let leaked = std::mem::take(&mut self.awaits)
+            .into_inner()
+            .unwrap_or_default();
+        std::mem::forget(leaked);
     }
 
     /// Whether this task still owns the durable ACP driver claim.
@@ -3313,6 +3314,11 @@ impl Task {
             FrameMessage::Response { id, raw, router } => {
                 let key = id_key(&id);
                 self.handle_response(seq, key, raw, router).await;
+            }
+            // The loops intercept the sentinel before dispatching it; an
+            // Ended frame reaching here would mean the pipeline reordered.
+            FrameMessage::Ended => {
+                tracing::error!(session = %self.session_id, "end-of-stream sentinel dispatched twice");
             }
         }
         let _ = done.send(());
@@ -4701,6 +4707,10 @@ impl Task {
             tokio::select! {
                 frame = self.frames.recv() => match frame {
                     Some(frame) => {
+                        if matches!(frame.message, FrameMessage::Ended) {
+                            let _ = frame.done.send(());
+                            break;
+                        }
                         self.touch_activity(frame.seq).await;
                         let target = matches!(
                             &frame.message,
@@ -4719,10 +4729,6 @@ impl Task {
                     }
                     None => break,
                 },
-                ended = self.bridge.ended.recv() => {
-                    let _ = ended;
-                    break;
-                }
                 _ = tokio::time::sleep_until(deadline) => break,
             }
         }
@@ -5085,6 +5091,15 @@ fn permission_options_json(options: &[PermissionOption]) -> Vec<Value> {
 /// A JSON-RPC id as a stable string key (numbers stringify, strings pass through).
 fn id_key(id: &Value) -> String {
     relay::relay_id_key(id)
+}
+
+/// The id a durable record carried, spelled string or number: pre-migration
+/// binaries wrote request ids as JSON numbers.
+fn json_id_string(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .map(str::to_string)
+        .or_else(|| value.as_i64().map(|number| number.to_string()))
 }
 
 impl Task {

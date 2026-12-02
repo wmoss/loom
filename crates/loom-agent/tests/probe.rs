@@ -11,6 +11,7 @@ use loom_agent::catalog::selectors::{self, Selector};
 mod common;
 
 #[tokio::test]
+#[serial_test::serial]
 async fn a_probe_lists_models_and_reads_each_models_options() {
     let command = common::fixture_bin("acp-catalog-fixture");
     let mut session = LiveSession::open(&command, "claude", &[])
@@ -51,6 +52,7 @@ async fn a_probe_lists_models_and_reads_each_models_options() {
 }
 
 #[tokio::test]
+#[serial_test::serial]
 async fn a_probe_reports_a_failing_model_without_dying() {
     let command = common::fixture_bin("acp-catalog-fixture");
     let mut session = LiveSession::open(
@@ -72,6 +74,7 @@ async fn a_probe_reports_a_failing_model_without_dying() {
 }
 
 #[tokio::test]
+#[serial_test::serial]
 async fn a_hanging_adapter_hits_the_request_timeout() {
     std::env::set_var("LOOM_ACP_REQUEST_TIMEOUT_MS", "200");
     let command = common::fixture_bin("acp-catalog-fixture");
@@ -91,6 +94,7 @@ async fn a_hanging_adapter_hits_the_request_timeout() {
 }
 
 #[tokio::test]
+#[serial_test::serial]
 #[ignore = "live harness probe — set LOOM_LIVE_PROBE_CMD to an installed adapter command and run with --ignored"]
 async fn a_live_harness_probe_lists_models() {
     let command = std::env::var("LOOM_LIVE_PROBE_CMD")
