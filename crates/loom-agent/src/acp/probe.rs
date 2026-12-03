@@ -213,7 +213,15 @@ async fn probe_session(
 
     let model_config_id = handshake.model_config_id.clone();
     let _ = ready_tx.send(Ok(handshake));
+    // A harness whose adapter rate-limits rapid option reads declares a probe
+    // pace; honour it before each per-model fetch.
+    let pace = crate::harnesses::for_kind_str(harness)
+        .map(|harness| harness.probe_pace())
+        .unwrap_or(Duration::ZERO);
     while let Some((model_id, reply)) = fetch_rx.recv().await {
+        if !pace.is_zero() {
+            tokio::time::sleep(pace).await;
+        }
         let _ = reply.send(set_model_options(cx, &session_id, &model_config_id, &model_id).await);
     }
     Ok(())

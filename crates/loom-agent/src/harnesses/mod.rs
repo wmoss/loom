@@ -194,6 +194,14 @@ pub trait Harness: Sync {
     /// Whether the harness binary is on `PATH` (presence, not health).
     fn available(&self) -> BoxFut<bool>;
 
+    /// How long the catalogue probe waits between this harness's
+    /// `session/set_config_option` calls. Cursor's adapter rate-limits
+    /// back-to-back option reads and answers them with errors, so it is
+    /// paced; the default probes at full speed.
+    fn probe_pace(&self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
+
     /// The ACP adapter command, using the same override precedence as a live
     /// launch: an env var, then a config setting, then the harness default.
     fn acp_command<'a>(&'a self, db: &'a Db) -> Pin<Box<dyn Future<Output = String> + Send + 'a>>;
@@ -349,5 +357,19 @@ mod tests {
             assert!(!harness.label().is_empty());
         }
         assert_eq!(seen.len(), BuiltinAgentKind::ALL.len());
+    }
+
+    #[test]
+    fn only_cursor_paces_the_catalogue_probe() {
+        for harness in all() {
+            let paced = harness.kind() == BuiltinAgentKind::CursorAgent;
+            assert_eq!(
+                harness.probe_pace().is_zero(),
+                !paced,
+                "{} must{} declare a probe pace",
+                harness.kind().as_str(),
+                if paced { "" } else { " not" }
+            );
+        }
     }
 }

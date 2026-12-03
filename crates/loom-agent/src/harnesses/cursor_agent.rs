@@ -141,6 +141,12 @@ impl Harness for CursorAgentHarness {
         Box::pin(async { bin().await.is_some() })
     }
 
+    /// Cursor's adapter rejects back-to-back option reads, so the catalogue
+    /// probe paces its per-model fetches.
+    fn probe_pace(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(200)
+    }
+
     fn acp_command<'a>(&'a self, db: &'a Db) -> super::AcpCommandFut<'a> {
         Box::pin(acp_cmd(db))
     }

@@ -93,6 +93,41 @@ async fn a_hanging_adapter_hits_the_request_timeout() {
     std::env::remove_var("LOOM_ACP_REQUEST_TIMEOUT_MS");
 }
 
+/// An adapter that rate-limits back-to-back option reads is satisfied by a
+/// harness that declares a probe pace (cursor-agent) and rejects an unpaced
+/// one (claude) — the per-harness pacing the registry owns.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_paced_harness_satisfies_a_rate_limiting_adapter() {
+    let command = format!(
+        "ACP_FIXTURE_MIN_INTERVAL_MS=100 {}",
+        common::fixture_bin("acp-catalog-fixture")
+    );
+    let mut paced = LiveSession::open(&command, "cursor-agent", &[])
+        .await
+        .expect("the paced probe opens");
+    paced
+        .fetch_model("fixture-alpha")
+        .await
+        .expect("the first paced fetch is allowed");
+    paced
+        .fetch_model("fixture-beta")
+        .await
+        .expect("the pace keeps fetches past the adapter's rate limit");
+
+    let mut unpaced = LiveSession::open(&command, "claude", &[])
+        .await
+        .expect("the unpaced probe opens");
+    unpaced
+        .fetch_model("fixture-alpha")
+        .await
+        .expect("the first fetch is allowed");
+    assert!(
+        unpaced.fetch_model("fixture-beta").await.is_err(),
+        "back-to-back fetches trip the adapter's rate limit"
+    );
+}
+
 #[tokio::test]
 #[serial_test::serial]
 #[ignore = "live harness probe — set LOOM_LIVE_PROBE_CMD to an installed adapter command and run with --ignored"]

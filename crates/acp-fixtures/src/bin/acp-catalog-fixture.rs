@@ -12,9 +12,14 @@
 //! - `ACP_FIXTURE_HANG_METHOD` — an ACP method (`initialize`, `session/new`,
 //!   `session/set_config_option`) that never answers, exercising caller
 //!   timeouts.
+//! - `ACP_FIXTURE_MIN_INTERVAL_MS` — model an adapter that rate-limits
+//!   `session/set_config_option`: a call arriving less than this long after
+//!   the previous one answers with an error, exercising the probe's
+//!   per-harness pacing.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use agent_client_protocol::v1::schema::SessionUpdate;
 use agent_client_protocol::v1::schema::{
@@ -140,6 +145,11 @@ struct CatalogFixture {
     models: Vec<FixtureModel>,
     fail_models: Vec<String>,
     hang_method: Option<String>,
+    /// Tests set `ACP_FIXTURE_MIN_INTERVAL_MS` to model an adapter that
+    /// rate-limits `session/set_config_option`: a call arriving less than
+    /// this long after the previous one answers with an error.
+    min_interval: Option<Duration>,
+    last_config_at: Mutex<Option<Instant>>,
     sessions: Mutex<HashMap<SessionId, Session>>,
     next_session: Mutex<u64>,
 }
@@ -150,6 +160,11 @@ impl CatalogFixture {
             models: configured_models(),
             fail_models: failing_models(),
             hang_method: std::env::var("ACP_FIXTURE_HANG_METHOD").ok(),
+            min_interval: std::env::var("ACP_FIXTURE_MIN_INTERVAL_MS")
+                .ok()
+                .and_then(|ms| ms.parse().ok())
+                .map(Duration::from_millis),
+            last_config_at: Mutex::new(None),
             sessions: Mutex::new(HashMap::new()),
             next_session: Mutex::new(0),
         })
@@ -275,6 +290,13 @@ impl CatalogFixture {
         request: SetSessionConfigOptionRequest,
         responder: Responder<SetSessionConfigOptionResponse>,
     ) -> Result<()> {
+        if let Some(min) = self.min_interval {
+            let mut last = self.last_config_at.lock().unwrap();
+            if last.is_some_and(|last| last.elapsed() < min) {
+                return responder.respond_with_error(Error::internal_error());
+            }
+            *last = Some(Instant::now());
+        }
         let requested = match &request.value {
             SessionConfigOptionValue::ValueId { value } => value.to_string(),
             SessionConfigOptionValue::Boolean { value } => value.to_string(),
