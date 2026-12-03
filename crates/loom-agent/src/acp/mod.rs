@@ -2500,12 +2500,17 @@ impl Task {
             pending_perms: Mutex::new(HashMap::new()),
             effective_mode: None,
             current_mode: None,
-            harness: None,
-            profile: String::new(),
+            // A fresh task must speak the session's own harness vocabulary:
+            // mode ids only mean something within one harness (Cursor's
+            // ordinary mode id is `agent`, which the kind-agnostic reading
+            // treats as Codex's no-prompt posture and would auto-approve),
+            // and the handshake's catalogue write-through attests the
+            // profile. `recover` fills both the same way.
+            harness: crate::agent_kind::BuiltinAgentKind::parse(&session.agent_kind),
+            profile: session.profile.clone(),
             metadata: Arc::new(Mutex::new(AcpMetadata::default())),
             pending_mode: HashMap::new(),
             pending_config: HashMap::new(),
-            load_session_cap: false,
             external_turn: false,
             pending_interrupt_notice_through: None,
             automatic_dispatch_paused: false,
