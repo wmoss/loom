@@ -1794,7 +1794,13 @@ async fn slack_launch_effort(db: &Db, profile_name: &str) -> Result<Option<Strin
         );
         return Ok(None);
     };
-    if metadata.efforts.iter().any(|choice| choice.id == effort) {
+    // Builtins ship no static effort lists — the catalogue owns them — so a
+    // direct list check silently drops the effort whenever the store is
+    // empty: the first-boot gate fell through, or the probe failed. The
+    // shared `validate_effort` contract is ungated for builtins (the live
+    // session's options stay the authority); only a custom agent's fixed
+    // list can reject.
+    if crate::agent::validate_effort(&metadata, "", &effort).is_ok() {
         Ok(Some(effort))
     } else {
         tracing::warn!(
@@ -2428,6 +2434,10 @@ mod tests {
         assert_eq!(parse_repo_prefix("note: hi"), (None, "note: hi".into()));
     }
 
+    /// The Slack effort default resolves on a *builtin* default profile with
+    /// an empty catalogue — builtins ship no static effort lists, so this
+    /// pins that a catalogue-less builtin still keeps its configured effort
+    /// (the store being empty must not silently drop it).
     #[tokio::test]
     async fn slack_effort_defaults_medium_and_can_inherit_the_profile() {
         let db = crate::db::connect_in_memory().await.unwrap();

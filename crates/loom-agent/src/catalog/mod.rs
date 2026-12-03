@@ -7,7 +7,7 @@ mod store;
 mod succession;
 
 pub use provision::CREDENTIALS_ENV;
-pub use reconcile::{first_boot_gate, spawn_refresh, write_through, Trigger};
+pub use reconcile::{first_boot_gate, spawn_refresh, write_through, Trigger, GATE_TIMEOUT};
 pub use selectors::{normalize, NormalizedSelectors};
 pub(crate) use succession::successor;
 

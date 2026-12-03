@@ -40,8 +40,10 @@ const BOOTSTRAP_CAP: Duration = Duration::from_secs(15 * 60);
 
 /// How long [`first_boot_gate`] waits for its parallel probes before the
 /// HTTP port opens anyway. The probes are not stopped on fall-through —
-/// they finish in the background.
-const GATE_TIMEOUT: Duration = Duration::from_secs(60);
+/// they finish in the background. Callers that wait for the server's port
+/// (the CLI's daemonized-start health wait) must budget for this delay,
+/// so it is exported as the ceiling a boot can legally take.
+pub const GATE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Whether [`first_boot_gate`] already ran this process's boot probes, so
 /// [`run`] skips its own boot pass.
