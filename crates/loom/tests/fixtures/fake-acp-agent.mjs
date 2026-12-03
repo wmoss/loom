@@ -31,6 +31,9 @@
 //                        `FAKE_ACP_COMPACT_DELAY` ms
 //   permission:NAME      a session/request_permission that BLOCKS the turn until the
 //                        client answers (exercises both auto-answer and REST-answer)
+//   unsupported         send a request the client does not implement (fs/read_text_file)
+//                        and echo the client's answer back as an agent chunk — pins
+//                        that the answer arrived and the turn continued past it
 //   directories          echo the additionalDirectories supplied at new/load
 //   resources            echo the names of supplied resource_link blocks
 //   poison               make this adapter reject this and every later prompt;
@@ -203,6 +206,20 @@ function askPermission(name) {
     id: reqId,
     method: "session/request_permission",
     params: { sessionId, toolCall, options },
+  });
+  return p;
+}
+
+// A request the client does not implement: it must answer method-not-found,
+// and the answer resolving here proves the client kept serving the turn.
+function askUnsupported() {
+  const reqId = 20000 + pending.size + Math.floor(Math.random() * 1000);
+  const p = new Promise((resolve) => pending.set(reqId, resolve));
+  send({
+    jsonrpc: JSONRPC,
+    id: reqId,
+    method: "fs/read_text_file",
+    params: { path: "./unimplemented.txt" },
   });
   return p;
 }
@@ -422,6 +439,12 @@ async function runToken(tok) {
     if (!outcome || !outcome.outcome || outcome.outcome.outcome === "cancelled") {
       cancelled = true;
     }
+  } else if (tok === "unsupported") {
+    await askUnsupported();
+    notify({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "unsupported answered" },
+    });
   } else if (tok === "resources") {
     notify({
       sessionUpdate: "agent_message_chunk",

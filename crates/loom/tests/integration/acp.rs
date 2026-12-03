@@ -4066,6 +4066,68 @@ async fn an_adapter_exit_mid_burst_journals_every_trailing_frame() {
     );
 }
 
+/// 4b. An adapter request loom does not implement must be answered
+///     method-not-found — and, because the bridge pushed a seq for its
+///     frame, the answer path must consume that seq too: the content
+///     streamed after the request journals normally, and the ack cursor
+///     reaches the relay's last spooled frame instead of lagging one
+///     frame behind for the rest of the session.
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unsupported_agent_request_is_answered_without_desyncing_the_ack_pairing() {
+    let ts = TestServer::start().await;
+    let id = "acp-unsupported-request";
+    start_new(&ts, id, None, None).await;
+
+    ts.client
+        .post(
+            "/api/sessions/prompt/create",
+            json!({ "text": "unsupported|say:after-the-request", "session": id }),
+        )
+        .await
+        .unwrap();
+
+    let chat = poll_chat(&ts, id, Duration::from_secs(10), |blocks| {
+        blocks.iter().any(|b| b["kind"] == "turn_end")
+    })
+    .await;
+    let blocks = chat["blocks"].as_array().unwrap();
+    let message = blocks
+        .iter()
+        .find(|b| b["kind"] == "agent_message")
+        .expect("the prose around the request reached the journal");
+    let text = message["payload"]["text"].as_str().unwrap();
+    assert!(
+        text.contains("unsupported answered"),
+        "the client answered the unsupported request: {text}"
+    );
+    assert!(
+        text.contains("after-the-request"),
+        "the content after the request streamed intact: {text}"
+    );
+
+    // The ack cursor must reach the relay's high-water mark: a stranded seq
+    // (a frame answered inline without consuming its queue entry) offsets
+    // every later pairing and leaves the cursor one frame behind forever.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let (acked, spooled) = loop {
+        let session = session_mod::get(&ts.state.db, id).await.unwrap().unwrap();
+        let acked = session.acp_ack_seq.max(0) as u64;
+        let mut relay = tapestry::Client::connect(&format!("weaver-{id}"))
+            .await
+            .unwrap();
+        let spooled = relay.ping().await.unwrap().spooled;
+        if acked == spooled || tokio::time::Instant::now() >= deadline {
+            break (acked, spooled);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(
+        acked, spooled,
+        "the ack cursor reaches the relay's last spooled frame"
+    );
+}
+
 /// 5. Crash recovery: stop the loom-side task mid-turn, re-attach, and the
 ///    replayed frames re-ingest with no duplicate blocks and an advanced cursor.
 #[serial]
