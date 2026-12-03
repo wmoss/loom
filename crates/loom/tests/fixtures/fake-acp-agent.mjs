@@ -31,6 +31,9 @@
 //                        `FAKE_ACP_COMPACT_DELAY` ms
 //   permission:NAME      a session/request_permission that BLOCKS the turn until the
 //                        client answers (exercises both auto-answer and REST-answer)
+//   unsupported         send a request the client does not implement (fs/read_text_file)
+//                        and echo the client's answer back as an agent chunk — pins
+//                        that the answer arrived and the turn continued past it
 //   directories          echo the additionalDirectories supplied at new/load
 //   resources            echo the names of supplied resource_link blocks
 //   poison               make this adapter reject this and every later prompt;
@@ -75,8 +78,8 @@ const setupUnavailableAttempts = Number(process.env.FAKE_ACP_UNAVAILABLE_ATTEMPT
 let setupAttempts = 0;
 const pending = new Map(); // our request id -> resolver awaiting the client's response
 
-function send(obj) {
-  process.stdout.write(JSON.stringify(obj) + "\n");
+function send(obj, onWritten) {
+  process.stdout.write(JSON.stringify(obj) + "\n", onWritten);
 }
 function respond(id, result) {
   send({ jsonrpc: JSONRPC, id, result });
@@ -88,8 +91,11 @@ function rejectMethod(id, method) {
     error: { code: -32601, message: `Method not found: ${method}` },
   });
 }
-function notify(update) {
-  send({ jsonrpc: JSONRPC, method: "session/update", params: { sessionId, update } });
+function notify(update, onWritten) {
+  send(
+    { jsonrpc: JSONRPC, method: "session/update", params: { sessionId, update } },
+    onWritten,
+  );
 }
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
@@ -204,6 +210,20 @@ function askPermission(name) {
   return p;
 }
 
+// A request the client does not implement: it must answer method-not-found,
+// and the answer resolving here proves the client kept serving the turn.
+function askUnsupported() {
+  const reqId = 20000 + pending.size + Math.floor(Math.random() * 1000);
+  const p = new Promise((resolve) => pending.set(reqId, resolve));
+  send({
+    jsonrpc: JSONRPC,
+    id: reqId,
+    method: "fs/read_text_file",
+    params: { path: "./unimplemented.txt" },
+  });
+  return p;
+}
+
 async function handleLoad(id, params) {
   sessionId = params.sessionId;
   additionalDirectories = params.additionalDirectories || [];
@@ -223,6 +243,20 @@ async function handleLoad(id, params) {
 async function runToken(tok) {
   if (tok === "directories") {
     notify({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: JSON.stringify(additionalDirectories) } });
+  } else if (tok.startsWith("burstexit:")) {
+    const count = Number(tok.slice("burstexit:".length));
+    // Stream the chunks, each write confirmed, then die without answering
+    // the prompt: the client must still journal every chunk before it ends
+    // the turn. Exiting only from the last write's callback guarantees the
+    // data reached the pipe first.
+    for (let i = 0; i < count; i++) {
+      const last = i === count - 1;
+      notify(
+        { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `burst-${i} ` } },
+        last ? () => process.exit(0) : undefined,
+      );
+    }
+    return new Promise(() => {});
   } else if (tok.startsWith("say:")) {
     const text = tok.slice(4);
     const half = Math.ceil(text.length / 2);
@@ -405,6 +439,12 @@ async function runToken(tok) {
     if (!outcome || !outcome.outcome || outcome.outcome.outcome === "cancelled") {
       cancelled = true;
     }
+  } else if (tok === "unsupported") {
+    await askUnsupported();
+    notify({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "unsupported answered" },
+    });
   } else if (tok === "resources") {
     notify({
       sessionUpdate: "agent_message_chunk",
