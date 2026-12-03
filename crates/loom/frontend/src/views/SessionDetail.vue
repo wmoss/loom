@@ -29,6 +29,7 @@ import SessionTabs from '../components/SessionTabs.vue';
 import SessionConversation from '../components/SessionConversation.vue';
 import ArtifactsPanel from '../components/ArtifactsPanel.vue';
 import ChangesPanel from '../components/ChangesPanel.vue';
+import CommitsPanel from '../components/CommitsPanel.vue';
 import { cancelSessionBacktrack, completeSessionOpen } from '../lib/workbenchMetrics';
 import { openSessionEvents, type SessionEventsHandle } from '../lib/sessionEvents';
 import { useCommandScope, type Command } from '../lib/commands';
@@ -78,7 +79,7 @@ const error = ref('');
 // written while the person is on the page only adds the tab, so nobody is moved
 // away from what they are reading or typing.
 type LocalTab = 'document' | 'terminal' | 'conversation' | 'shells';
-type WorkTab = LocalTab | 'review';
+type WorkTab = LocalTab | 'artifacts' | 'commits' | 'changes';
 const isAcp = computed(() => ws.value?.protocol === 'acp');
 const docArtifact = computed(() => ws.value?.doc_artifact ?? '');
 const hasDocument = ref(false);
@@ -115,13 +116,18 @@ const effectiveLocalTab = computed<LocalTab>(() => localTab.value ?? defaultTab.
 // The artifacts surface is open whenever the path is under `…/artifacts`.
 const artifactsActive = computed(() => route.path.startsWith(`/s/${props.id}/artifacts`));
 const changesActive = computed(() => route.path === `/s/${props.id}/changes`);
-const reviewActive = computed(() => artifactsActive.value || changesActive.value);
+const commitsActive = computed(() => route.path === `/s/${props.id}/commits`);
+const reviewActive = computed(
+  () => artifactsActive.value || commitsActive.value || changesActive.value,
+);
 
 // Popped out into the rail beside the work area vs docked as the work-area tab.
 // Transient (defaults docked on a fresh open); only the rail *width* persists.
 const poppedOut = ref(false);
 const artifactsDocked = computed(() => artifactsActive.value && !poppedOut.value);
-const reviewDocked = computed(() => artifactsDocked.value || changesActive.value);
+const reviewDocked = computed(
+  () => artifactsDocked.value || commitsActive.value || changesActive.value,
+);
 const railOpen = computed(() => artifactsActive.value && poppedOut.value);
 const dockedArtifactsRef = ref<InstanceType<typeof ArtifactsPanel> | null>(null);
 const railArtifactsRef = ref<InstanceType<typeof ArtifactsPanel> | null>(null);
@@ -135,7 +141,15 @@ function activeArtifactsPanel(): InstanceType<typeof ArtifactsPanel> | null {
 
 // The pane the work area shows: the artifacts panel when docked, else the
 // effective local tab (so a popped-out artifact leaves the work pane in place).
-const workTab = computed<WorkTab>(() => (reviewDocked.value ? 'review' : effectiveLocalTab.value));
+const workTab = computed<WorkTab>(() =>
+  artifactsDocked.value
+    ? 'artifacts'
+    : changesActive.value
+      ? 'changes'
+      : commitsActive.value
+        ? 'commits'
+        : effectiveLocalTab.value,
+);
 
 // Lazy-mount panes on first visit, then keep them (v-show) so re-selecting is
 // instant. The terminal is always mounted; the rest start cold so a session-open
@@ -147,6 +161,7 @@ const mounted = reactive({
   conversation: false,
   shells: false,
   artifacts: artifactsActive.value,
+  commits: commitsActive.value,
   changes: changesActive.value,
 });
 watch(
@@ -167,6 +182,13 @@ watch(
   changesActive,
   (on) => {
     if (on) mounted.changes = true;
+  },
+  { immediate: true },
+);
+watch(
+  commitsActive,
+  (on) => {
+    if (on) mounted.commits = true;
   },
   { immediate: true },
 );
@@ -198,12 +220,16 @@ async function guardedArtifactLayout(change: () => void | Promise<void>): Promis
 }
 
 async function selectTab(t: WorkTab) {
-  if (t === 'review') {
-    // Review owns the deep-linked Artifacts / Changes choice. Reopening it
-    // preserves the current choice and otherwise defaults to Artifacts.
+  if (t === 'artifacts' || t === 'commits' || t === 'changes') {
+    const active =
+      t === 'artifacts'
+        ? artifactsActive.value
+        : t === 'changes'
+          ? changesActive.value
+          : commitsActive.value;
     await guardedArtifactLayout(async () => {
       poppedOut.value = false;
-      if (!reviewActive.value) await router.push(`/s/${props.id}/artifacts`);
+      if (!active) await router.push(`/s/${props.id}/${t}`);
     });
     return;
   }
@@ -226,15 +252,16 @@ async function selectTab(t: WorkTab) {
 let pageActive = false;
 function activeMobileSurface(): MobileSessionSurface {
   if (changesActive.value) return 'changes';
+  if (commitsActive.value) return 'commits';
   if (artifactsActive.value) return 'artifacts';
   // Phones have no Doc surface yet; they open on Chat (defaultToMobileConversation).
   return effectiveLocalTab.value === 'document' ? 'conversation' : effectiveLocalTab.value;
 }
 async function selectMobileSurface(surface: MobileSessionSurface) {
-  if (surface === 'artifacts' || surface === 'changes') {
+  if (surface === 'artifacts' || surface === 'commits' || surface === 'changes') {
     await guardedArtifactLayout(async () => {
       poppedOut.value = false;
-      const path = surface === 'artifacts' ? 'artifacts' : 'changes';
+      const path = surface;
       if (!route.path.startsWith(`/s/${props.id}/${path}`)) {
         await router.push(`/s/${props.id}/${path}`);
       }
@@ -253,7 +280,10 @@ function publishMobileNavigation() {
     openDetails: () => headerRef.value?.openDetails(),
   });
 }
-watch([ws, effectiveLocalTab, artifactsActive, changesActive], publishMobileNavigation);
+watch(
+  [ws, effectiveLocalTab, artifactsActive, commitsActive, changesActive],
+  publishMobileNavigation,
+);
 
 function defaultToMobileConversation() {
   if (
@@ -270,12 +300,16 @@ type WorkTabEntry = { key: WorkTab; label: string };
 const ACP_WORK_TABS: WorkTabEntry[] = [
   { key: 'conversation', label: 'Conversation' },
   { key: 'shells', label: 'Shells' },
-  { key: 'review', label: 'Review' },
+  { key: 'artifacts', label: 'Artifacts' },
+  { key: 'commits', label: 'Commits' },
+  { key: 'changes', label: 'Code Review' },
 ];
 const TERMINAL_WORK_TABS: WorkTabEntry[] = [
   { key: 'terminal', label: 'Agent' },
   { key: 'conversation', label: 'Conversation' },
-  { key: 'review', label: 'Review' },
+  { key: 'artifacts', label: 'Artifacts' },
+  { key: 'commits', label: 'Commits' },
+  { key: 'changes', label: 'Code Review' },
 ];
 const workTabs = computed<WorkTabEntry[]>(() => {
   const backend = isAcp.value ? ACP_WORK_TABS : TERMINAL_WORK_TABS;
@@ -314,30 +348,6 @@ const sessionCommands = computed<Command[]>(() => [
     hint: true,
     run: () => moveWorkTab(1),
   },
-  ...(reviewActive.value
-    ? [
-        {
-          id: 'session.review.artifacts',
-          label: 'Open Artifacts',
-          keys: ['a'],
-          run: async () => {
-            await guardedArtifactLayout(async () => {
-              await router.push(`/s/${props.id}/artifacts`);
-            });
-          },
-        },
-        {
-          id: 'session.review.changes',
-          label: 'Open Changes',
-          keys: ['c'],
-          run: async () => {
-            await guardedArtifactLayout(async () => {
-              await router.push(`/s/${props.id}/changes`);
-            });
-          },
-        },
-      ]
-    : []),
   ...(isAcp.value && workTab.value === 'shells'
     ? [
         {
@@ -644,6 +654,7 @@ onUnmounted(() => {
       <SessionTabs
         class="hidden sm:flex"
         :tab="workTab"
+        :id="props.id"
         :artifacts-popped="railOpen"
         :protocol="ws.protocol"
         :document="hasDocument"
@@ -686,32 +697,14 @@ onUnmounted(() => {
           <SessionConversation :session="ws" :active="workTab === 'conversation'" />
         </div>
 
-        <!-- Review is the one route owner for the kept-alive Artifacts and
-             Changes renderers. Existing artifact deep links stay canonical. -->
+        <!-- Artifacts and Changes are top-level tabs now (see SessionTabs); this
+             is just the kept-alive host for whichever is docked. Existing
+             artifact deep links stay canonical. -->
         <div
-          v-if="(mounted.artifacts || mounted.changes) && !railOpen"
+          v-if="(mounted.artifacts || mounted.commits || mounted.changes) && !railOpen"
           v-show="reviewDocked"
           class="flex h-full min-h-0 flex-col"
         >
-          <nav
-            class="hidden shrink-0 gap-1 border-b border-line px-2 text-xs sm:flex"
-            aria-label="Review"
-          >
-            <router-link
-              :to="`/s/${props.id}/artifacts`"
-              class="border-b-2 px-2 py-1.5"
-              :class="artifactsActive ? 'border-accent text-fg' : 'border-transparent text-muted'"
-            >
-              Artifacts
-            </router-link>
-            <router-link
-              :to="`/s/${props.id}/changes`"
-              class="border-b-2 px-2 py-1.5"
-              :class="changesActive ? 'border-accent text-fg' : 'border-transparent text-muted'"
-            >
-              Changes
-            </router-link>
-          </nav>
           <div v-if="mounted.artifacts" v-show="artifactsDocked" class="min-h-0 flex-1">
             <ArtifactsPanel
               ref="dockedArtifactsRef"
@@ -720,6 +713,9 @@ onUnmounted(() => {
               :active="artifactsActive"
               @toggle-pop="togglePop"
             />
+          </div>
+          <div v-if="mounted.commits" v-show="commitsActive" class="min-h-0 flex-1">
+            <CommitsPanel :id="props.id" />
           </div>
           <div v-if="mounted.changes" v-show="changesActive" class="min-h-0 flex-1">
             <ChangesPanel :id="props.id" />
