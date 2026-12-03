@@ -1165,6 +1165,12 @@ pub(super) fn require_drivable_terminal(session: &Session) -> ApiResult<()> {
             session.id
         )));
     }
+    if session.status == "launching" {
+        return Err(AppError::conflict(format!(
+            "session '{}' is still launching — retry once it is running",
+            session.id
+        )));
+    }
     Err(AppError::conflict(format!(
         "session '{}' is suspended — wake it first (`loom sessions wake {}` or the Wake action)",
         session.id, session.id
@@ -1478,10 +1484,37 @@ async fn op_launch(context: OperationContext, input: ops::launch::Input) -> ApiR
     let actor = crate::provision::Actor::from_principal(&context.principal, delegated).ok_or_else(
         || AppError::new(StatusCode::FORBIDDEN, "credential cannot launch a session"),
     )?;
-    let created = crate::provision::create(st.clone(), input, actor)
+    // An interactive launch returns as soon as the session exists in the
+    // `launching` state; the clone/fetch, worktree build, and agent startup
+    // run as a tracked server task, so the caller (and the New Session form)
+    // is free immediately and provisioning failures surface on the session
+    // row instead of a held-open request.
+    let deferred = crate::provision::create_deferred(st.clone(), input, actor)
         .await
         .map_err(super::provision_error)?;
-    session_view(&st.db, &created.session, &created.branch).await
+    let session = deferred.session().clone();
+    let branch = deferred.branch().clone();
+    let task_state = st.clone();
+    let task_session_id = session.id.clone();
+    let task_id = crate::tasks::registry().start(
+        "session-launch",
+        &format!("{} {} ({})", session.id, branch.branch, branch.repo_root),
+    );
+    weaver_core::spawn_boxed(Box::pin(async move {
+        crate::provision::run_deferred(deferred).await;
+        // The outcome is durable on the session row; this finish only feeds
+        // the Debug page's task list.
+        let (state, detail) = match crate::session::get(&task_state.db, &task_session_id).await {
+            Ok(Some(row)) if row.status == "launching" => {
+                ("error", "launch did not complete".to_string())
+            }
+            Ok(Some(row)) => ("done", format!("status {}", row.status)),
+            Ok(None) => ("error", "session removed while launching".to_string()),
+            Err(error) => ("error", format!("could not read session: {error}")),
+        };
+        crate::tasks::registry().finish(task_id, state, &detail);
+    }));
+    session_view(&st.db, &session, &branch).await
 }
 
 /// Session credentials enqueue attributed updates; human sends remain immediate.
