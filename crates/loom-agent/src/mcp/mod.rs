@@ -541,12 +541,40 @@ fn capability_set_digest(adapter: &Adapter, set: &CapabilitySet, advertised: &Va
         {
             hasher.update([0]);
             hasher.update(
-                serde_json::to_vec(definition)
+                // Object-key order is a property of the build's dependency
+                // graph, not of the schema: adding any dependency that enables
+                // `serde_json`'s `preserve_order` flips every `Value` from
+                // sorted to insertion order (the `agent-client-protocol`
+                // crate does, through feature unification). Canonicalize
+                // before hashing so a digest means "this tool definition",
+                // never "this tool definition as today's lockfile orders
+                // it" — the sorted byte stream equals the pre-`preserve_order`
+                // one, so the pinned digests stay valid.
+                serde_json::to_vec(&canonical_json(definition))
                     .expect("builtin MCP tool definitions must serialize"),
             );
         }
     }
     format!("sha256:{}", hex::encode(hasher.finalize()))
+}
+
+/// A `Value` with every object's keys sorted (recursively), so two documents
+/// that differ only in key order serialize to the same bytes.
+fn canonical_json(value: &Value) -> Value {
+    match value {
+        Value::Object(fields) => {
+            let mut names: Vec<_> = fields.keys().collect();
+            names.sort_unstable();
+            Value::Object(
+                names
+                    .into_iter()
+                    .map(|name| (name.clone(), canonical_json(&fields[name])))
+                    .collect(),
+            )
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonical_json).collect()),
+        other => other.clone(),
+    }
 }
 
 /// Expand profile-facing capability sets into the exact rules persisted on a
