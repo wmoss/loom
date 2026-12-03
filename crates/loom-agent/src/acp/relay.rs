@@ -173,16 +173,29 @@ impl BridgeDriver {
     pub(crate) async fn run(mut self) {
         loop {
             tokio::select! {
-                write = self.write_rx.recv() => if let Some(mut line) = write {
-                    line.push('\n');
-                    if self.relay.write(line.as_bytes()).await.is_err() {
-                        break;
+                // A closed channel is immediately ready forever, so the `None`
+                // arms must exit rather than spin: the transport is gone, so
+                // nothing more can be written or read, and the task that owned
+                // the bridge has ended — holding the loop open would pin the
+                // relay subscription (and a CPU core) for as long as the relay
+                // lives, which on JournalFailure is exactly as long as the
+                // backlog is meant to.
+                write = self.write_rx.recv() => match write {
+                    Some(mut line) => {
+                        line.push('\n');
+                        if self.relay.write(line.as_bytes()).await.is_err() {
+                            break;
+                        }
                     }
+                    None => break,
                 },
-                ack = self.ack_rx.recv() => if let Some(seq) = ack {
-                    if self.relay.ack(seq).await.is_err() {
-                        break;
+                ack = self.ack_rx.recv() => match ack {
+                    Some(seq) => {
+                        if self.relay.ack(seq).await.is_err() {
+                            break;
+                        }
                     }
+                    None => break,
                 },
                 event = self.relay.recv() => match event {
                     Some(RelayEvent::Frame { seq, payload }) => {
@@ -306,9 +319,10 @@ impl Incoming {
     /// Rewrite a line the crate would drop before dispatch, stranding the
     /// seq the driver pushed for it and desyncing every later pairing:
     ///
-    /// - not valid JSON — retained here as an [`UNPARSED`] notification the
-    ///   handler ignores, keeping one line → one dispatched message → one
-    ///   popped seq;
+    /// - not a JSON-RPC message — not valid JSON at all, a batch array, a
+    ///   bare scalar, or an object with neither `method` nor `id`. All are
+    ///   retained here as an [`UNPARSED`] notification the handler ignores,
+    ///   keeping one line → one dispatched message → one popped seq;
     /// - a response whose id is not one this connection published — a
     ///   spool-replayed answer to a request a previous process sent, which
     ///   the crate would drop with no registered awaiter. Rewritten as a
@@ -321,10 +335,16 @@ impl Incoming {
         let Ok(value) = serde_json::from_str::<Value>(line) else {
             return Some(wrapped_notification(UNPARSED, serde_json::json!({})));
         };
-        let id = value.get("id")?;
-        if value.get("method").is_some() {
+        let Some(object) = value.as_object() else {
+            return Some(wrapped_notification(UNPARSED, serde_json::json!({})));
+        };
+        if object.contains_key("method") {
+            // A request or notification always dispatches.
             return None;
         }
+        let Some(id) = object.get("id") else {
+            return Some(wrapped_notification(UNPARSED, serde_json::json!({})));
+        };
         let mut live = self.live.lock().unwrap();
         if live.remove(&relay_id_key(id)) {
             // A response to a request this connection sent; the id is spent.
@@ -342,4 +362,63 @@ fn outgoing_request_id(line: &str) -> Option<String> {
         return None;
     }
     Some(relay_id_key(value.get("id")?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// The transient flows spawn a real relay supervisor, so isolate its
+    /// sockets in a throwaway home — same dance as the integration suites.
+    /// A lib test runs from `target/debug/deps`, so the sibling-`tapestry`
+    /// resolution the production launcher uses cannot find the supervisor;
+    /// point at it explicitly, and keep the local runner: a suite launched
+    /// inside a container session inherits a container placement that
+    /// refuses a temp-directory cwd.
+    fn isolated_home() -> tempfile::TempDir {
+        let home = tempfile::tempdir().expect("isolated weaver home");
+        let profile = if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        };
+        let target = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(profile);
+        assert!(
+            target.join("tapestry").exists(),
+            "workspace binary tapestry not built; run `cargo build --workspace`"
+        );
+        std::env::set_var("WEAVER_HOME", home.path());
+        std::env::set_var("WEAVER_TAPESTRY_BIN", target.join("tapestry"));
+        std::env::set_var("LOOM_RUNNER", "local");
+        home
+    }
+
+    /// Dropping the bridge and the transport must wind the driver down even
+    /// while the relay is still alive: its channels close, and a closed
+    /// channel is immediately ready forever — the `None` arms must exit
+    /// instead of spinning. This is the JournalFailure window, where the
+    /// task detaches precisely so the relay's backlog survives for replay.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn the_driver_exits_when_the_bridge_and_transport_drop_with_the_relay_alive() {
+        let _home = isolated_home();
+        let cwd = tempfile::tempdir().expect("relay cwd");
+        let name = "relay-driver-lifetime-test";
+        crate::backend::new_relay_session(name, "sleep 60", &[], false, cwd.path(), 1)
+            .await
+            .expect("relay session spawns");
+        let stream = crate::backend::subscribe_relay(name, 0)
+            .await
+            .expect("relay subscription opens");
+        let (bridge, transport, driver) = bridge(stream);
+        drop(bridge);
+        drop(transport);
+        tokio::time::timeout(Duration::from_secs(10), driver.run())
+            .await
+            .expect("the driver exits once nobody can write or ack");
+        let _ = crate::backend::kill_session_and_wait(name).await;
+    }
 }

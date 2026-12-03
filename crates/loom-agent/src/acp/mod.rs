@@ -1637,9 +1637,16 @@ impl SessionHandler {
         dispatch: Dispatch<UntypedMessage, UntypedMessage>,
     ) -> Result<(), agent_client_protocol::Error> {
         use agent_client_protocol::Error;
+        // Every dispatched message pairs with exactly one relay frame, so the
+        // seq pops up front — including for the request arms answered inline
+        // below, which never reach the task. A strand here would offset every
+        // later frame's pairing: the driver pushed one seq per frame, and the
+        // handler must pop exactly one per dispatched message, in order.
+        let seq = self.seqs.pop().unwrap_or(0);
         let message = match dispatch {
             // Loom implements only permission requests; answer anything else
             // the agent asks for as unsupported so it never waits forever.
+            // The frame's seq is already consumed, so the pairing holds.
             Dispatch::Request(request, responder) => {
                 if request.method != method::SESSION_REQUEST_PERMISSION {
                     return responder.respond_with_error(Error::method_not_found());
@@ -1696,7 +1703,6 @@ impl SessionHandler {
                 }
             }
         };
-        let seq = self.seqs.pop().unwrap_or(0);
         let (done_tx, done) = oneshot::channel();
         self.frames_tx
             .send(Frame {
