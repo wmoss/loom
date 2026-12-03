@@ -1788,11 +1788,15 @@ async fn start_inner(
     let session = session::get(&state.db, session_id)
         .await?
         .ok_or_else(|| anyhow!("session {session_id} not found"))?;
-    if launch.harness == "antigravity" && matches!(launch.new_or_load, NewOrLoad::Load { .. }) {
+    // A harness whose adapter reopens with account defaults (the registry's
+    // `reapplies_selections_on_load`) must reapply the last acknowledged
+    // selections on a load launch.
+    if matches!(launch.new_or_load, NewOrLoad::Load { .. })
+        && crate::harnesses::for_kind_str(&launch.harness)
+            .is_some_and(|harness| harness.reapplies_selections_on_load())
+    {
         use crate::catalog::selectors::{self, Selector};
 
-        // agy can reopen the conversation with account defaults after a
-        // process restart. Reapply the last acknowledged selections.
         let metadata = Task::load_persisted_metadata(&state.db, session_id).await?;
         launch.initial_model = selectors::current_model(&metadata.config_options);
         launch.initial_effort = selectors::find(&metadata.config_options, Selector::Effort)
@@ -2377,8 +2381,6 @@ struct Task {
     metadata: Arc<Mutex<AcpMetadata>>,
     pending_mode: HashMap<String, PendingMode>,
     pending_config: HashMap<String, oneshot::Sender<Result<AcpMetadata>>>,
-    #[allow(dead_code)]
-    load_session_cap: bool,
     /// A recovered adapter-owned turn with no prompt response id. Normal turns
     /// are closed by their prompt response instead.
     external_turn: bool,
@@ -2647,7 +2649,6 @@ impl Task {
             metadata: Arc::new(Mutex::new(metadata)),
             pending_mode: HashMap::new(),
             pending_config: HashMap::new(),
-            load_session_cap: false,
             external_turn,
             pending_interrupt_notice_through: None,
             automatic_dispatch_paused,
@@ -2839,7 +2840,6 @@ impl Task {
         let init: wire::InitializeResult =
             serde_json::from_value(res).context("invalid ACP initialize response")?;
         validate_mcp_capabilities(launch, &init.agent_capabilities)?;
-        self.load_session_cap = init.agent_capabilities.load_session;
         self.metadata.lock().unwrap().steering_supported = init.meta.steering.supported;
         self.metadata.lock().unwrap().prompt_queueing_supported =
             init.agent_capabilities.meta.claude_code.prompt_queueing;

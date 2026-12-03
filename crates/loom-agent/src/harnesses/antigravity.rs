@@ -96,6 +96,13 @@ impl Harness for AntigravityHarness {
         Box::pin(binary_on_path("agy"))
     }
 
+    /// agy can reopen the conversation with the account's defaults after a
+    /// process restart, so a `session/load` launch re-applies the last
+    /// acknowledged selections.
+    fn reapplies_selections_on_load(&self) -> bool {
+        true
+    }
+
     fn acp_command<'a>(&'a self, db: &'a Db) -> super::AcpCommandFut<'a> {
         Box::pin(acp_cmd(db))
     }

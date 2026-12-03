@@ -169,6 +169,14 @@ pub trait Harness: Sync {
         false
     }
 
+    /// Whether a `session/load` reopen can drop the adapter's last selected
+    /// model and effort back to account defaults, so the launch re-applies
+    /// the last acknowledged selections. Antigravity reopens that way after
+    /// a process restart.
+    fn reapplies_selections_on_load(&self) -> bool {
+        false
+    }
+
     /// The ACP mode id this harness advertises for one of Loom's launch
     /// postures. A harness's own advertised id maps to itself: a live session
     /// persists the adapter id in `Session.current_mode`, and a respawn
