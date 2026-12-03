@@ -54,8 +54,8 @@ const creating = ref(false);
 // keep launching.
 type AfterLaunch = 'open' | 'back' | 'another';
 const AFTER_LAUNCH_OPTIONS: { value: AfterLaunch; label: string; hint: string }[] = [
-  { value: 'open', label: 'Open session', hint: 'Follow the launch into the session' },
-  { value: 'back', label: 'Go back', hint: 'Return to the screen the launch started from' },
+  { value: 'open', label: 'Open this session', hint: 'Follow the launch into the session' },
+  { value: 'back', label: 'Back to home', hint: 'Return to the screen the launch started from' },
   { value: 'another', label: 'Launch another', hint: 'Clear the form and keep launching' },
 ];
 const afterLaunch = ref<AfterLaunch>('open');
@@ -1324,25 +1324,27 @@ onUnmounted(() => {
         Cancel
       </button>
       <!-- One preference, three visible values: what happens once the launched
-           session exists. Native radios keep arrow-key navigation and checked
-           semantics; the pill styling makes the current choice scannable. -->
+           session exists. The caption sits inside the group as plain,
+           non-clickable text so the whole box reads as one control; each
+           answer is a bordered chip, so only the chips look clickable.
+           Native radios keep arrow-key navigation and checked semantics. -->
       <div
-        class="flex flex-wrap items-center gap-1 text-xs"
+        class="flex flex-wrap items-center gap-1 rounded-lg border border-line bg-input p-1 text-xs"
         role="radiogroup"
-        aria-label="After launch"
+        aria-labelledby="after-launch-label"
         data-testid="after-launch"
       >
-        <span class="mr-0.5 text-muted">After launch:</span>
+        <span id="after-launch-label" class="pl-1 pr-0.5 text-muted">After launch</span>
         <label
           v-for="option in AFTER_LAUNCH_OPTIONS"
           :key="option.value"
           :title="option.hint"
           :data-testid="`after-launch-${option.value}`"
-          class="cursor-pointer rounded-full px-2 py-0.5"
+          class="cursor-pointer rounded-full border px-2 py-0.5"
           :class="
             afterLaunch === option.value
-              ? 'bg-info-soft text-info ring-1 ring-inset ring-info-line/30'
-              : 'text-muted hover:bg-subtle'
+              ? 'border-info-line/30 bg-info-soft text-info'
+              : 'border-line bg-surface text-muted hover:border-info-line/40 hover:text-default'
           "
         >
           <input

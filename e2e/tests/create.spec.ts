@@ -157,7 +157,7 @@ test.describe('creating a session via the UI form', () => {
     expect(Math.round((await createButton.boundingBox())!.y)).toBe(buttonY);
   });
 
-  test('returns to the screen the launch started from when the after-launch choice is Go back', async ({
+  test('returns to the screen the launch started from when the after-launch choice is Back to home', async ({
     page,
     weaver,
   }) => {
@@ -203,7 +203,7 @@ test.describe('creating a session via the UI form', () => {
     await page.keyboard.press('n');
     await expect(page).toHaveURL(`${weaver.baseUrl}/sessions/new`);
 
-    await expect(page.getByLabel('Open session', { exact: true })).toBeChecked();
+    await expect(page.getByLabel('Open this session', { exact: true })).toBeChecked();
     await page.getByTestId('after-launch-back').click();
 
     await page.getByPlaceholder(repoPlaceholder).fill(weaver.repoPath);
@@ -228,7 +228,7 @@ test.describe('creating a session via the UI form', () => {
     // The unchecked box is the operator's stored preference, so it survives
     // even a full reload.
     await page.goto(`${weaver.baseUrl}/sessions/new`);
-    await expect(page.getByLabel('Go back', { exact: true })).toBeChecked();
+    await expect(page.getByLabel('Back to home', { exact: true })).toBeChecked();
   });
 
   test('a background launch still surfaces a validation refusal', async ({
@@ -241,7 +241,7 @@ test.describe('creating a session via the UI form', () => {
     ).toBeVisible();
     await page.keyboard.press('n');
     await expect(page).toHaveURL(`${weaver.baseUrl}/sessions/new`);
-    await expect(page.getByLabel('Open session', { exact: true })).toBeChecked();
+    await expect(page.getByLabel('Open this session', { exact: true })).toBeChecked();
     await page.getByTestId('after-launch-back').click();
 
     // A synchronous refusal (409 conflict) from the launch operation.
