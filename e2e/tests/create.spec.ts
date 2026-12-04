@@ -285,6 +285,16 @@ test.describe('creating a session via the UI form', () => {
     await expect(page.getByPlaceholder('Add a /health endpoint')).toHaveValue('');
     await expect(page.getByPlaceholder(repoPlaceholder)).toHaveValue('');
 
+    // The reset must also re-resolve the default profile's settings — the
+    // Profile settings panel repopulates so the next launch is immediately
+    // creatable, the same as a fresh visit to the drawer.
+    await expect
+      .poll(() => page.getByTestId('launch-profile-picker').inputValue())
+      .toBe('default');
+    await expect
+      .poll(() => page.getByTestId('override-agent').inputValue())
+      .toContain('Shell');
+
     // The spree continues immediately — the deferred launch already freed the
     // form — and the notice moves on to the newest session.
     await page.getByPlaceholder(repoPlaceholder).fill(weaver.repoPath);

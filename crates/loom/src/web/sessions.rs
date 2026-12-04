@@ -1878,8 +1878,15 @@ async fn op_launches_resolve(
         "" => crate::profile::DEFAULT_PROFILE,
         name => name,
     };
+    // The profile permit keeps the capacity read serialized with admissions,
+    // but a read-only preview must not queue on the resolver permit: a
+    // deferred launch holds that one for its whole provisioning — clone,
+    // handshake, worktree, and agent startup — and a preview blocked behind
+    // it leaves the launch form blank until the other session's agent is
+    // live. The launch op recomputes the revision under the permit anyway,
+    // so a preview that races a registry edit only surfaces as the normal
+    // 409 drift retry.
     let _profile_permit = st.launch_gate.acquire_profile(profile_name).await;
-    let _resolver_permit = st.launch_gate.acquire_resolver().await;
     Ok(super::launches::resolve_launch(
         st,
         &input.selection,

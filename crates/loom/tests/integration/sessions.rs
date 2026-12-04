@@ -262,6 +262,36 @@ async fn interactive_launch_returns_before_provisioning_completes() {
         .unwrap();
 }
 
+/// A read-only launch preview must not queue behind the resolver permit: a
+/// deferred launch holds it from validation through agent startup, and the
+/// "launch another" flow re-resolves the default profile the moment the
+/// create returns. If the preview waited for the permit, the launch form's
+/// settings would stay blank until the other session's agent is live — the
+/// exact regression this pins.
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn launch_preview_resolves_while_provisioning_holds_the_resolver_permit() {
+    let ts = TestServer::start().await;
+    // Stand in for the deferred-launch task's hold: the global resolver
+    // permit is held from validate_launch until the agent has started.
+    let resolver = ts.state.launch_gate.acquire_resolver().await;
+    let preview = ts.client.post(
+        "/api/sessions/launches/resolve",
+        json!({ "selection": { "profile": "default", "overrides": {} } }),
+    );
+    let resolved = tokio::time::timeout(Duration::from_secs(2), preview)
+        .await
+        .expect("a read-only preview resolves without the resolver permit")
+        .unwrap();
+    drop(resolver);
+    assert_eq!(resolved["selection"]["profile"], "default");
+    assert!(
+        !resolved["agent"].as_str().unwrap_or("").is_empty(),
+        "the preview carries the default profile's agent"
+    );
+    assert!(resolved["valid"].as_bool().unwrap());
+}
+
 /// A provisioning failure after the row exists — a base revision that resolves
 /// nowhere — settles the session as a recoverable error with a blocked
 /// handoff note, while the launch request itself still succeeded.
