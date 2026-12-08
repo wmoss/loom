@@ -867,6 +867,27 @@ sole driver. Claude-over-ACP installs **only** the `SessionStart` primer hook (t
 launch-gate seed are redundant under ACP, where the protocol's turn edges and the
 `bypassPermissions` posture replace them.
 
+The other ACP harnesses get the same `SessionStart` injections through their own
+native mechanisms, so a compaction re-orients every harness the same way —
+`loom hook --event session-start` with `source: "compact"` on stdin answers with
+the same concise `loom summary` replay:
+
+- **Codex** hooks are declared in the launch's `CODEX_CONFIG` (the adapter passes
+  them to the app server as session-flags config), and the exact installed hook
+  command rides the launch. Codex only runs hooks the user has trusted, so right
+  after `initialize` the session task executes the harness registry's hook-review
+  plan (`harnesses::codex`'s `HookTrust`): list the directory's hooks over
+  `_codex/hooks/list`, then trust only Loom's own hook over
+  `_codex/hooks/trust`. A launch that installs no hook performs no review.
+- **Opencode** has no hook runner; a Loom-authored plugin is the equivalent
+  surface. A Weaver launch writes the plugin into the session's run directory
+  and loads it by merging its path into `OPENCODE_CONFIG_CONTENT`. The plugin
+  speaks Opencode's 2.x plugin API and watches its `session.compaction.ended`
+  event, pushing the replay into the first model request afterwards — see
+  `harnesses::opencode`. (On a goal-less Weaver launch Codex carries the primer
+  twice — opening prompt plus hook — the same trade-off Claude-over-ACP makes
+  with `appendSystemPrompt`.)
+
 The hooks also stamp a soothing, **quiet `idle` tag** — the calm "resting, no one
 needed" state, deliberately *not* on the loud ladder, so an idle agent never
 reads as needing the user. `working` (a prompt was submitted — the user is

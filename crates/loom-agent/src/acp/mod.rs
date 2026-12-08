@@ -172,6 +172,12 @@ pub struct AcpLaunch {
     /// The session's goal, sent as the first `session/prompt` (journaled as the
     /// first `user_message`). `None` waits for the first REST prompt.
     pub goal: Option<String>,
+    /// The SessionStart hook command a Weaver-prelude launch installed into
+    /// the adapter's config (see `harnesses::codex::configure_acp`), verbatim.
+    /// A harness that only runs trusted hooks reviews this exact command over
+    /// its ACP extension methods during the handshake — `None` means no hook
+    /// was installed and no review happens.
+    pub session_hook: Option<String>,
     /// Maximum time to wait for one ACP setup response. Kept on the launch so
     /// integration tests can exercise a silent adapter without a 30-second wait.
     pub setup_timeout: Duration,
@@ -2853,6 +2859,17 @@ impl Task {
         self.metadata.lock().unwrap().steering_supported = init.meta.steering.supported;
         self.metadata.lock().unwrap().prompt_queueing_supported =
             init.agent_capabilities.meta.claude_code.prompt_queueing;
+        // A harness that only runs trusted hooks (codex's hook review) gets
+        // the exact SessionStart hook this launch installed trusted before
+        // the first turn can run it; no hook installed means no review.
+        if let (Some(_), Some(plan)) = (
+            launch.session_hook.as_deref(),
+            self.harness
+                .map(crate::harnesses::for_kind)
+                .and_then(|harness| harness.hook_trust()),
+        ) {
+            self.trust_session_hook(launch, plan, cmd_rx).await;
+        }
 
         match &launch.new_or_load {
             NewOrLoad::New { cwd, meta } => {
@@ -3012,6 +3029,68 @@ impl Task {
             }
         }
         Ok(())
+    }
+
+    /// Trust the SessionStart hook this launch installed, executing the
+    /// harness's hook-review plan (see [`crate::harnesses::HookTrust`]), so
+    /// harnesses that only run trusted hooks — Codex — actually run the
+    /// primer/compaction replay the launch config carries. The plan selects
+    /// only the launch's exact hook command; an operator's own hooks keep
+    /// their trust state. Best-effort: any failure logs and the session
+    /// continues without hook-injected context, never blocking the launch.
+    async fn trust_session_hook(
+        &mut self,
+        launch: &AcpLaunch,
+        plan: &'static crate::harnesses::HookTrust,
+        cmd_rx: &mut mpsc::Receiver<Command>,
+    ) {
+        let Some(hook) = launch.session_hook.as_deref() else {
+            return;
+        };
+        let result: Result<()> = async {
+            let cwd = launch.cwd.to_string_lossy().into_owned();
+            let (prepared, _) = self.prepare_request(plan.list_method, (plan.list_params)(&cwd))?;
+            let (listed, err) = self
+                .await_response(
+                    Box::pin(prepared.block_task()),
+                    plan.list_method,
+                    launch.setup_timeout,
+                    cmd_rx,
+                )
+                .await?;
+            let listed =
+                listed.ok_or_else(|| anyhow!("listing the harness hooks failed: {err:?}"))?;
+            let pending = (plan.select)(&listed, hook);
+            if pending.is_empty() {
+                return Ok(());
+            }
+            let (prepared, _) =
+                self.prepare_request(plan.trust_method, (plan.trust_params)(&cwd, &pending))?;
+            let (trusted, err) = self
+                .await_response(
+                    Box::pin(prepared.block_task()),
+                    plan.trust_method,
+                    launch.setup_timeout,
+                    cmd_rx,
+                )
+                .await?;
+            let trusted =
+                trusted.ok_or_else(|| anyhow!("trusting the session hook failed: {err:?}"))?;
+            anyhow::ensure!(
+                (plan.is_trusted)(&trusted),
+                "the harness did not report the hook as trusted"
+            );
+            Ok(())
+        }
+        .await;
+        if let Err(error) = result {
+            tracing::warn!(
+                session = %self.session_id,
+                %error,
+                "could not trust the installed session hook; \
+                 the session runs without hook-injected context"
+            );
+        }
     }
 
     /// Await the response to a published setup request, pumping frames and
@@ -5491,6 +5570,7 @@ mod tests {
             initial_fast: (!fast.is_empty()).then(|| fast.to_string()),
             harness: String::new(),
             goal: None,
+            session_hook: None,
             setup_timeout: std::time::Duration::from_secs(1),
         };
 

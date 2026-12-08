@@ -210,6 +210,35 @@ pub trait Harness: Sync {
     /// requests.
     fn auto_approves_permissions(&self, mode: &str) -> bool;
 
+    /// The ACP extension surface for reviewing hooks before the harness runs
+    /// them, when the harness gates hook config behind a trust handshake
+    /// (Codex's hook review). `None` — the default — means the harness runs
+    /// its configured hooks as-is. The plan is pure wire shape; the session
+    /// task executes it right after `initialize`, trusting only the exact
+    /// hook command the launch installed (see
+    /// [`AcpLaunch::session_hook`]).
+    fn hook_trust(&self) -> Option<&'static HookTrust> {
+        None
+    }
+
+    /// The SessionStart hook command a Weaver-prelude launch declares in the
+    /// harness's adapter config — the Claude-Code hook-bundle equivalent,
+    /// carrying the primer on a genuine start/resume/clear and the concise
+    /// re-orientation after a compaction. `None` — the default — means the
+    /// harness injects that context another way or not at all. The launch
+    /// carries the command so a hook-reviewing harness can trust exactly it
+    /// (see [`Harness::hook_trust`]).
+    fn session_hook(&self, _loom_bin: &str) -> Option<String> {
+        None
+    }
+
+    /// Whether a Weaver-prelude launch loads Loom's re-orientation plugin
+    /// into the harness's adapter config — the hookless harness's equivalent
+    /// of [`Harness::session_hook`] (see `opencode::configure_acp`).
+    fn session_plugin(&self) -> bool {
+        false
+    }
+
     /// Whether the harness binary is on `PATH` (presence, not health).
     fn available(&self) -> BoxFut<bool>;
 
@@ -246,11 +275,33 @@ pub trait Harness: Sync {
     }
 }
 
+/// A harness's hook-review wire contract, executed generically by the session
+/// task during the handshake (see [`Harness::hook_trust`]). Every part is a
+/// pure function so the whole plan is a static; the session task supplies the
+/// request machinery and the exact hook command the launch installed.
+pub struct HookTrust {
+    /// The ACP extension method listing the hooks the harness loaded for a
+    /// directory, with their trust status.
+    pub list_method: &'static str,
+    /// The ACP extension method recording trust for listed hooks.
+    pub trust_method: &'static str,
+    /// Params for the listing request, given the session's work directory.
+    pub list_params: fn(cwd: &str) -> Value,
+    /// Params for the trust request, given the work directory and the
+    /// selected hook entries.
+    pub trust_params: fn(cwd: &str, hooks: &[Value]) -> Value,
+    /// From a listing result, the entries to trust: exactly the launch's own
+    /// hook command (`hook`), still awaiting review. An empty selection means
+    /// nothing is left to do.
+    pub select: fn(listed: &Value, hook: &str) -> Vec<Value>,
+    /// Whether the trust request's result reports the hooks as trusted.
+    pub is_trusted: fn(result: &Value) -> bool,
+}
+
 /// The descriptor for a harness id, or `None` when it names no builtin.
 pub fn for_kind_str(kind: &str) -> Option<&'static dyn Harness> {
     Some(for_kind(BuiltinAgentKind::parse(kind)?))
 }
-
 /// The descriptor for a builtin kind. Exhaustive, so a new
 /// [`BuiltinAgentKind`] variant forces an entry here.
 pub fn for_kind(kind: BuiltinAgentKind) -> &'static dyn Harness {
