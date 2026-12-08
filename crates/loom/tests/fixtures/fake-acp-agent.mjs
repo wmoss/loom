@@ -37,6 +37,9 @@
 //                        that the answer arrived and the turn continued past it
 //   directories          echo the additionalDirectories supplied at new/load
 //   resources            echo the names of supplied resource_link blocks
+//   hooktrust            echo the recorded `_codex/hooks/trust` request params
+//                        (the codex hook-review exchange; needs
+//                        FAKE_ACP_HOOK_TRUST=1, else the recorded value is null)
 //   poison               make this adapter reject this and every later prompt;
 //                        only a process restart clears the failure
 //
@@ -77,6 +80,16 @@ let poisoned = false;
 const singlePrompt = process.env.FAKE_ACP_SINGLE_PROMPT === "1";
 const setupUnavailableAttempts = Number(process.env.FAKE_ACP_UNAVAILABLE_ATTEMPTS || "0");
 let setupAttempts = 0;
+// codex-acp's hook-review extension methods (`FAKE_ACP_HOOK_TRUST=1`, or
+// `full` to also list hooks the client must not trust): the hooks Loom
+// installed through CODEX_CONFIG are listed as untrusted `sessionFlags`
+// entries until a `_codex/hooks/trust` request records them. The `hooktrust`
+// prompt script streams back what was trusted.
+const hookTrustMode = process.env.FAKE_ACP_HOOK_TRUST || "";
+const hookTrust = hookTrustMode === "1" || hookTrustMode === "full";
+let hookTrustRequest = null;
+let hookListSeen = false;
+let hookListEcho = null;
 const pending = new Map(); // our request id -> resolver awaiting the client's response
 let nextPermissionId = 10000 + Math.floor(Math.random() * 1000);
 
@@ -248,7 +261,15 @@ async function handleLoad(id, params) {
 }
 
 async function runToken(tok) {
-  if (tok === "directories") {
+  if (tok === "hooktrust") {
+    notify({
+      sessionUpdate: "agent_message_chunk",
+      content: {
+        type: "text",
+        text: JSON.stringify({ trust: hookTrustRequest, listed: hookListSeen, hooks: hookListEcho }),
+      },
+    });
+  } else if (tok === "directories") {
     notify({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: JSON.stringify(additionalDirectories) } });
   } else if (tok.startsWith("burstexit:")) {
     const count = Number(tok.slice("burstexit:".length));
@@ -689,6 +710,61 @@ function handleMessage(msg) {
       if (promptQueueing && promptActive) promptQueue.push({ id: msg.id, params: msg.params });
       else void handlePrompt(msg.id, msg.params);
       break;
+    case "_codex/hooks/list": {
+      if (!hookTrust) {
+        rejectMethod(msg.id, msg.method);
+        break;
+      }
+      hookListSeen = true;
+      // Model codex-acp: report the hooks Loom merged into CODEX_CONFIG as
+      // untrusted session-flags entries, exactly as the adapter would.
+      const config = JSON.parse(process.env.CODEX_CONFIG || "{}");
+      const hooks = (config.hooks?.SessionStart || []).flatMap((group, gi) =>
+        (group.hooks || []).map((handler, hi) => ({
+          key: `/<session-flags>/config.toml:session_start:${gi}:${hi}`,
+          eventName: "sessionStart",
+          handlerType: "command",
+          command: handler.command,
+          source: "sessionFlags",
+          sourcePath: "/<session-flags>/config.toml",
+          trustStatus: "untrusted",
+          currentHash: `sha256:${gi}:${hi}`,
+        })),
+      );
+      // `full` additionally lists everything the client must NOT trust: an
+      // operator hook, a lookalike command from another binary, and copies of
+      // Loom's own hook that are already trusted or policy-managed.
+      if (hookTrustMode === "full" && hooks.length > 0) {
+        const loomCommand = hooks[0].command;
+        hooks.push(
+          { key: "operator-start", eventName: "sessionStart", handlerType: "command",
+            command: "welcome.sh", source: "sessionFlags", sourcePath: "/<session-flags>/config.toml",
+            trustStatus: "untrusted", currentHash: "sha256:operator" },
+          { key: "lookalike-start", eventName: "sessionStart", handlerType: "command",
+            command: "/other/loom hook --event session-start", source: "sessionFlags",
+            sourcePath: "/<session-flags>/config.toml", trustStatus: "untrusted",
+            currentHash: "sha256:lookalike" },
+          { key: "already-trusted", eventName: "sessionStart", handlerType: "command",
+            command: loomCommand, source: "sessionFlags", sourcePath: "/<session-flags>/config.toml",
+            trustStatus: "trusted", currentHash: "sha256:trusted" },
+          { key: "policy-managed", eventName: "sessionStart", handlerType: "command",
+            command: loomCommand, source: "sessionFlags", sourcePath: "/<session-flags>/config.toml",
+            trustStatus: "managed", currentHash: "sha256:managed" },
+        );
+      }
+      hookListEcho = hooks;
+      respond(msg.id, { cwd: msg.params.cwd, hooks, warnings: [], errors: [] });
+      break;
+    }
+    case "_codex/hooks/trust": {
+      if (!hookTrust) {
+        rejectMethod(msg.id, msg.method);
+        break;
+      }
+      hookTrustRequest = msg.params;
+      respond(msg.id, { trusted: true });
+      break;
+    }
     case "_session/steering":
       if (steeringSupported) handleSteering(msg.id, msg.params);
       else rejectMethod(msg.id, msg.method);
