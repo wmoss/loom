@@ -153,6 +153,7 @@ fn fresh_launch(
         initial_fast: None,
         harness: String::new(),
         goal: goal.map(str::to_string),
+        session_hook: None,
         setup_timeout: Duration::from_secs(5),
     }
 }
@@ -173,6 +174,7 @@ fn transient_launch(ts: &TestServer, env: Vec<(String, String)>) -> AcpLaunch {
         initial_fast: None,
         harness: String::new(),
         goal: None,
+        session_hook: None,
         setup_timeout: Duration::from_secs(5),
     }
 }
@@ -202,6 +204,7 @@ async fn silent_setup_stage_times_out_and_cleans_provider_state() {
         initial_fast: None,
         harness: String::new(),
         goal: Some("say:never starts".to_string()),
+        session_hook: None,
         setup_timeout: Duration::from_millis(150),
     };
 
@@ -292,6 +295,7 @@ async fn transient_setup_failure_preserves_the_acp_session_id() {
         initial_fast: None,
         harness: String::new(),
         goal: None,
+        session_hook: None,
         setup_timeout: Duration::from_millis(200),
     };
     let error = acp::start(&ts.state.acp_ctx(), "acp-readiness-keep", launch)
@@ -798,6 +802,7 @@ async fn launch_model_and_effort_replace_adapter_config_defaults() {
         initial_fast: None,
         harness: String::new(),
         goal: None,
+        session_hook: None,
         setup_timeout: Duration::from_secs(5),
     };
     acp::start(&ts.state.acp_ctx(), "acp-launch-config", launch)
@@ -839,6 +844,7 @@ async fn load_preserves_adapter_restored_model_and_effort() {
         initial_fast: None,
         harness: String::new(),
         goal: None,
+        session_hook: None,
         setup_timeout: Duration::from_secs(5),
     };
     acp::start(&ts.state.acp_ctx(), "acp-load-config", launch)
@@ -905,6 +911,7 @@ async fn a_cursor_load_reapplies_the_persisted_model_over_the_adapter_default() 
         initial_fast: None,
         harness: "cursor-agent".to_string(),
         goal: None,
+        session_hook: None,
         setup_timeout: Duration::from_secs(5),
     };
     acp::start(&ts.state.acp_ctx(), "acp-cursor-load-reapply", launch)
@@ -6783,7 +6790,11 @@ async fn preview_renders_the_journal_tail_as_text() {
 
 /// I. Phase 6, the builtin codex over codex-acp: a REST create with
 ///    `protocol: "acp"` resolves the `acp.codex_cmd` adapter (the fake here),
-///    stamps the row, and drives a full goal turn through the journal.
+///    stamps the row, and drives a full goal turn through the journal. The
+///    fake rejects `_codex/hooks/*` (no `FAKE_ACP_HOOK_TRUST`), so this also
+///    pins that an adapter without the hook-review extension — or one that
+///    refuses the review — never blocks the launch: the warn is swallowed
+///    and the goal turn completes.
 #[serial]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn builtin_codex_launches_over_codex_acp() {
@@ -6835,6 +6846,161 @@ async fn builtin_codex_launches_over_codex_acp() {
         .find(|b| b["kind"] == "agent_message")
         .expect("the goal turn replied");
     assert_eq!(reply["payload"]["text"], "codex online");
+}
+
+/// The codex hook-trust exchange: Codex only runs hooks the user has trusted,
+/// so the handshake lists the hooks the launch config installed and trusts
+/// Loom's own SessionStart hook over codex-acp's `_codex/hooks/*` extension
+/// methods — selecting exactly the installed command, before the first turn
+/// can run it. The fake adapter (FAKE_ACP_HOOK_TRUST=full) also lists hooks
+/// loom must NOT trust (an operator hook, a lookalike command, an
+/// already-trusted and a policy-managed copy) and echoes the trust request
+/// back over the goal turn.
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codex_session_trusts_its_sessionstart_hook() {
+    let ts = TestServer::start().await;
+    // The env override wins over any config setting and any ambient value a
+    // developer machine carries, so the scripted fake answers the handshake.
+    let _codex_cmd = EnvVarSet::set(
+        "WEAVER_CODEX_ACP_CMD",
+        &format!("FAKE_ACP_HOOK_TRUST=full {}", agent_cmd()),
+    );
+
+    let created = ts
+        .client
+        .post(
+            "/api/sessions/launch",
+            json!({ "title": "Codex hook trust", "goal": "hooktrust", "cwd": ts.cwd(),
+                    "agent": "codex", "protocol": "acp" }),
+        )
+        .await
+        .expect("builtin codex creates over acp");
+    let id = created["id"].as_str().unwrap().to_string();
+
+    let chat = poll_chat(&ts, &id, Duration::from_secs(20), |blocks| {
+        blocks.iter().any(|b| b["kind"] == "turn_end")
+    })
+    .await;
+    let echoed = chat["blocks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["kind"] == "agent_message")
+        .and_then(|b| b["payload"]["text"].as_str())
+        .expect("the goal turn echoed the trust request");
+    let review: Value = serde_json::from_str(echoed).expect("the echo is the review state JSON");
+    assert!(
+        review["listed"].as_bool().unwrap_or(false),
+        "the handshake listed the hooks: {review}"
+    );
+    let trust: Value = review["trust"].clone();
+    assert!(trust.is_object(), "a trust request was recorded: {review}");
+    assert!(
+        trust["cwd"]
+            .as_str()
+            .is_some_and(|cwd| cwd.ends_with("/.worktrees/codex-hook-trust")),
+        "the review is scoped to the session's worktree: {trust}"
+    );
+    let hooks = trust["hooks"].as_array().expect("the trusted hooks");
+    assert_eq!(hooks.len(), 1, "only loom's own hook is trusted: {trust}");
+    assert_eq!(
+        hooks[0]["key"],
+        "/<session-flags>/config.toml:session_start:0:0"
+    );
+    assert_eq!(hooks[0]["currentHash"], "sha256:0:0");
+    assert_eq!(
+        hooks[0]
+            .as_object()
+            .expect("a trust entry")
+            .keys()
+            .collect::<Vec<_>>(),
+        vec!["key", "currentHash"],
+        "a trust entry carries exactly the key and hash"
+    );
+}
+
+/// A codex launch that installs no SessionStart hook (a non-Weaver prelude)
+/// performs no hook review at all — the extension methods are never called,
+/// so the recorded trust request stays empty.
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codex_launch_without_a_hook_skips_hook_trust() {
+    let ts = TestServer::start().await;
+    let _codex_cmd = EnvVarSet::set(
+        "WEAVER_CODEX_ACP_CMD",
+        &format!("FAKE_ACP_HOOK_TRUST=full {}", agent_cmd()),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let goal = dir.path().join("goal.txt");
+    tokio::fs::write(&goal, "hooktrust").await.unwrap();
+    let addr = ts.addr.to_string();
+
+    let launch = loom::agent::build_acp_launch(
+        &ts.state.db,
+        &loom::agent::AcpLaunchSpec {
+            session_id: "s-codex-bare",
+            branch_id: "b-codex-bare",
+            runtime: "codex",
+            work_dir: ts.repo_path(),
+            server_addr: &addr,
+            model: "",
+            effort: "",
+            fast: "",
+            goal_file: Some(goal.as_path()),
+            primer_file: None,
+            extra_env: &[],
+            env_clear: false,
+            mode: "auto",
+            mode_from_live: false,
+            prelude: "none",
+            restricted: false,
+            allowed_tools: "[]",
+            mcp_access:
+                r#"{"selection":{"mode":"none","groups":[]},"capability_sets":[],"custom_servers":[]}"#,
+            custom: None,
+        },
+        loom::agent::AcpOpen::Fresh,
+    )
+    .await
+    .unwrap();
+    assert!(
+        launch.session_hook.is_none(),
+        "a non-Weaver prelude installs no hook"
+    );
+    let cfg: Value = serde_json::from_str(
+        launch
+            .env
+            .iter()
+            .find(|(name, _)| name == "CODEX_CONFIG")
+            .map(|(_, value)| value)
+            .expect("the adapter contract still carries CODEX_CONFIG"),
+    )
+    .unwrap();
+    assert!(
+        cfg.get("hooks").is_none(),
+        "no SessionStart hook is declared: {cfg}"
+    );
+
+    make_session(&ts, "codex-bare").await;
+    acp::start(&ts.state.acp_ctx(), "codex-bare", launch)
+        .await
+        .expect("the bare codex session starts");
+    let chat = poll_chat(&ts, "codex-bare", Duration::from_secs(15), |blocks| {
+        blocks.iter().any(|b| b["kind"] == "turn_end")
+    })
+    .await;
+    let echoed = chat["blocks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["kind"] == "agent_message")
+        .and_then(|b| b["payload"]["text"].as_str())
+        .expect("the goal turn echoed the review state");
+    assert_eq!(
+        echoed, r#"{"trust":null,"listed":false,"hooks":null}"#,
+        "no hook review happened: {echoed}"
+    );
 }
 
 #[serial]
@@ -7000,7 +7166,23 @@ async fn codex_acp_launch_maps_the_adapter_contract() {
     assert_eq!(cfg["model"], "gpt-5.3-codex");
     assert_eq!(cfg["model_reasoning_effort"], "high");
     assert_eq!(cfg["features"]["apps"], false);
+    // The Weaver prelude installs Codex's SessionStart hook — the same
+    // primer/compaction replay Claude Code's hook bundle provides.
+    let hook = &cfg["hooks"]["SessionStart"][0]["hooks"][0];
+    assert_eq!(hook["type"], "command");
+    assert!(hook["command"]
+        .as_str()
+        .expect("the hook command")
+        .ends_with(" hook --event session-start"));
     assert_eq!(launch.initial_model.as_deref(), Some("gpt-5.3-codex"));
+    assert!(
+        launch
+            .session_hook
+            .as_deref()
+            .is_some_and(|hook| hook.ends_with(" hook --event session-start")),
+        "the launch carries the installed hook command: {:?}",
+        launch.session_hook
+    );
     assert_eq!(launch.initial_effort.as_deref(), Some("high"));
     assert!(
         launch.mode.is_none(),
@@ -7049,6 +7231,13 @@ async fn codex_acp_launch_maps_the_adapter_contract() {
     assert_eq!(cfg["model"], "mine");
     assert_eq!(cfg["approvals_reviewer"], "auto_review");
     assert_eq!(cfg["features"]["apps"], false);
+    assert!(
+        cfg["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+            .as_str()
+            .expect("the hook command")
+            .ends_with(" hook --event session-start"),
+        "the operator's config gains the SessionStart hook: {cfg}"
+    );
     assert_eq!(launch.goal.as_deref(), Some("orient first"));
     assert_eq!(
         launch.additional_directories,

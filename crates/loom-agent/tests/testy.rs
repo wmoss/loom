@@ -36,6 +36,7 @@ fn testy_launch(cwd: std::path::PathBuf) -> AcpLaunch {
         initial_fast: None,
         harness: String::new(),
         goal: None,
+        session_hook: None,
         setup_timeout: Duration::from_secs(10),
     }
 }
