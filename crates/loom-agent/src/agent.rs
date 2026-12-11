@@ -15,7 +15,7 @@ use crate::backend;
 pub use crate::catalog::model_successor;
 use crate::custom_agents::CustomAgent;
 use crate::db::Db;
-use crate::harnesses::{antigravity, claude, codex};
+use crate::harnesses::{antigravity, claude, codex, opencode};
 use weaver_core::agent::{hooks_json, HookMode};
 use weaver_core::BoxFut;
 
@@ -910,10 +910,18 @@ pub struct AcpLaunchSpec<'a> {
 /// `_meta.claudeCode.options`. For the builtin codex it resolves `codex-acp`
 /// and maps the same inputs onto its env contract (`CODEX_CONFIG`,
 /// `INITIAL_AGENT_MODE`, `DEFAULT_AUTH_REQUEST`); Codex's `agent` mode routes
-/// approvals to Loom instead of its own model reviewer, and, being hookless,
-/// takes the primer as its opening prompt like the terminal path. A custom
-/// acp agent runs its `launch` command verbatim (setup stage first) as the
-/// adapter, with no `_meta`.
+/// approvals to Loom instead of its own model reviewer, and a goal-less
+/// launch still takes the primer as its opening prompt. A Weaver launch also
+/// installs the SessionStart hook into `CODEX_CONFIG` — so, as for Claude,
+/// the primer rides the hook on a genuine start/resume/clear and a compaction
+/// replays the concise re-orientation — and the session task trusts that hook
+/// over the adapter's hook-review methods during the handshake (a goal-less
+/// launch therefore carries the primer twice, the same trade-off
+/// Claude-over-ACP already makes with `appendSystemPrompt`). A Weaver launch
+/// of the builtin opencode loads Loom's re-orientation plugin through
+/// `OPENCODE_CONFIG_CONTENT`, its post-compaction equivalent of the same
+/// hook. A custom acp agent runs its `launch` command verbatim (setup stage
+/// first) as the adapter, with no `_meta`.
 pub async fn build_acp_launch(
     db: &Db,
     spec: &AcpLaunchSpec<'_>,
@@ -924,6 +932,9 @@ pub async fn build_acp_launch(
     let harness = builtin_runtime.and_then(crate::harnesses::for_kind_str);
     let is_codex = builtin_runtime == Some("codex");
     let is_claude = builtin_runtime == Some("claude");
+    let loom_bin = loom_bin_path();
+    let installs_session_hook =
+        spec.custom.is_none() && spec.prelude == "weaver" && !spec.restricted;
     let adapter_cmd = match spec.custom {
         // The `launch` command *is* the adapter; setup runs first, as for a
         // terminal custom agent.
@@ -943,16 +954,14 @@ pub async fn build_acp_launch(
         },
     };
 
-    if is_claude && spec.prelude == "weaver" && !spec.restricted {
+    if is_claude && installs_session_hook {
         // SessionStart only (see doc comment above); protocol turn edges and
         // the bypass posture make the other hooks redundant under ACP.
-        let loom_bin = loom_bin_path();
         if let Err(e) = install_hooks(spec.work_dir, &loom_bin, HookMode::Acp).await {
             tracing::warn!(work_dir = %spec.work_dir.display(), error = %e,
                 "acp hook setup failed; launching without the primer hook");
         }
     }
-
     let primer_text = read_opt(spec.primer_file).await;
     let mut goal_text = read_opt(spec.goal_file).await;
     let allowed_tools: Vec<String> = serde_json::from_str(spec.allowed_tools)
@@ -994,6 +1003,15 @@ pub async fn build_acp_launch(
         ));
     }
     let mut additional_directories = Vec::new();
+    // The session-start context injection a Weaver-prelude launch installs,
+    // decided by the harness registry: the exact SessionStart hook command
+    // (declared in the adapter config, carried on the launch so a
+    // hook-reviewing harness can trust exactly it) and/or the
+    // re-orientation plugin. A custom adapter or a non-Weaver prelude
+    // installs nothing.
+    let session_hook = harness
+        .filter(|_| installs_session_hook)
+        .and_then(|harness| harness.session_hook(&loom_bin));
     if is_codex {
         // Adapter-contract env, deferring to any operator-provided value.
         push_env_default(
@@ -1006,9 +1024,24 @@ pub async fn build_acp_launch(
         } else {
             codex::acp_mode(spec.mode)?
         };
-        additional_directories =
-            codex::configure_acp(&mut env, spec.model, spec.effort, &codex_mode)?;
+        additional_directories = codex::configure_acp(
+            &mut env,
+            spec.model,
+            spec.effort,
+            &codex_mode,
+            session_hook.as_deref(),
+        )?;
         push_env_default(&mut env, "INITIAL_AGENT_MODE", &codex_mode);
+    }
+    if harness.is_some_and(|harness| harness.session_plugin()) && installs_session_hook {
+        // The harness the registry flags loads Loom's re-orientation plugin —
+        // the hookless equivalent of the SessionStart hook (see
+        // `harnesses::opencode::REORIENTATION_PLUGIN`).
+        if let Err(e) = opencode::configure_acp(&mut env, spec.session_id, &loom_bin).await {
+            tracing::warn!(session = spec.session_id, error = %e,
+                "opencode re-orientation plugin setup failed; \
+                 launching without post-compaction re-orientation");
+        }
     }
     let mcp_servers =
         crate::mcp::acp_server_configs(&allowed_tools, Some(&mcp_snapshot), &env).await?;
@@ -1069,6 +1102,7 @@ pub async fn build_acp_launch(
             .map(|_| String::new())
             .unwrap_or_else(|| spec.runtime.to_string()),
         goal,
+        session_hook,
         setup_timeout: std::time::Duration::from_secs(30),
     })
 }
@@ -1755,6 +1789,9 @@ fn transient_prompt_launch(
     launch.mcp_servers = mcp_servers;
     launch.additional_directories.clear();
     launch.goal = None;
+    // The one-shot path strips the adapter's hook config and never runs the
+    // handshake, so there is no installed hook to trust.
+    launch.session_hook = None;
     launch.mode = Some("plan".to_string());
     launch.initial_model = None;
     launch.initial_effort = None;
@@ -2303,6 +2340,7 @@ mod tests {
             initial_fast: None,
             harness: String::new(),
             goal: Some("real goal".to_string()),
+            session_hook: None,
             setup_timeout: Duration::from_secs(30),
         };
 
@@ -2366,6 +2404,7 @@ mod tests {
             initial_fast: None,
             harness: String::new(),
             goal: Some("live goal".to_string()),
+            session_hook: None,
             setup_timeout: Duration::from_secs(30),
         };
 
@@ -2648,7 +2687,7 @@ mod tests {
             ),
         ];
 
-        configure_codex_acp(&mut env, "ignored", "high", "agent").unwrap();
+        configure_codex_acp(&mut env, "ignored", "high", "agent", None).unwrap();
 
         let config = codex_environment_config(&env);
         assert_eq!(config["model"], "operator");
@@ -2676,7 +2715,7 @@ mod tests {
     fn codex_acp_github_network_access_follows_the_credential_policy() {
         for mode in ["broker", "direct", "disabled", ""] {
             let mut env = vec![("LOOM_GITHUB_AUTH_MODE".to_string(), mode.to_string())];
-            configure_codex_acp(&mut env, "", "", "agent").unwrap();
+            configure_codex_acp(&mut env, "", "", "agent", None).unwrap();
             let config = codex_environment_config(&env);
             let domains = &config["features"]["network_proxy"]["domains"];
             for host in ["github.com", "api.github.com"] {
@@ -2699,7 +2738,7 @@ mod tests {
                 .to_string(),
             ),
         ];
-        configure_codex_acp(&mut env, "", "", "agent").unwrap();
+        configure_codex_acp(&mut env, "", "", "agent", None).unwrap();
         let config = codex_environment_config(&env);
         let domains = &config["features"]["network_proxy"]["domains"];
         assert_eq!(domains["api.github.com"], "deny");
@@ -2720,7 +2759,7 @@ mod tests {
                 serde_json::json!({"sandbox_workspace_write": {"writable_roots": roots}})
                     .to_string(),
             )];
-            let error = configure_codex_acp(&mut env, "", "", "agent").unwrap_err();
+            let error = configure_codex_acp(&mut env, "", "", "agent", None).unwrap_err();
             assert!(error.to_string().contains("writable_roots"), "{error:#}");
         }
     }
@@ -2731,16 +2770,480 @@ mod tests {
             "CODEX_CONFIG".to_string(),
             r#"{"approvals_reviewer":"auto_review"}"#.to_string(),
         )];
-        configure_codex_acp(&mut explicit_reviewer, "", "", "agent").unwrap();
+        configure_codex_acp(&mut explicit_reviewer, "", "", "agent", None).unwrap();
         let config: Value = serde_json::from_str(&explicit_reviewer[0].1).unwrap();
         assert_eq!(config["approvals_reviewer"], "auto_review");
+    }
+
+    /// A Weaver launch installs the SessionStart hook into the adapter config —
+    /// Codex's equivalent of the Claude Code hook bundle. The command is the
+    /// same one Claude Code runs, operator hook groups survive the merge
+    /// (including siblings sharing a group with an earlier Loom hook, which is
+    /// replaced), a malformed operator shape is left untouched rather than
+    /// clobbered, and repeated passes never duplicate Loom's own group.
+    #[test]
+    fn codex_weaver_launch_installs_the_sessionstart_hook() {
+        let mut env = vec![(
+            "CODEX_CONFIG".to_string(),
+            json!({
+                "hooks": {
+                    "SessionStart": [
+                        { "hooks": [
+                            { "type": "command", "command": "welcome.sh" },
+                            // An earlier Loom install from a since-moved binary.
+                            { "type": "command", "command": "/old/loom hook --event session-start" },
+                        ]},
+                        { "hooks": [{ "type": "command", "command": "stop.sh" }] }
+                    ],
+                    "Stop": [{ "hooks": [{ "type": "command", "command": "stop.sh" }] }]
+                }
+            })
+            .to_string(),
+        )];
+        configure_codex_acp(
+            &mut env,
+            "",
+            "",
+            "agent",
+            Some("/usr/bin/loom hook --event session-start"),
+        )
+        .unwrap();
+        let config = codex_environment_config(&env);
+        let groups = config["hooks"]["SessionStart"].as_array().unwrap();
+        assert_eq!(
+            groups.len(),
+            3,
+            "the operator's groups are preserved: {config}"
+        );
+        // The mixed group keeps its operator sibling and loses only the stale
+        // Loom handler.
+        assert_eq!(groups[0]["hooks"].as_array().unwrap().len(), 1);
+        assert_eq!(groups[0]["hooks"][0]["command"], "welcome.sh");
+        assert_eq!(groups[1]["hooks"][0]["command"], "stop.sh");
+        let loom = &groups[2]["hooks"][0];
+        assert_eq!(loom["type"], "command");
+        assert_eq!(loom["command"], "/usr/bin/loom hook --event session-start");
+        // Loom's hook output is bounded and self-authored: never spill it to disk.
+        assert_eq!(loom["additionalContextLimit"], 0);
+        assert_eq!(config["hooks"]["Stop"][0]["hooks"][0]["command"], "stop.sh");
+
+        // A second pass replaces Loom's own group instead of appending a copy.
+        configure_codex_acp(
+            &mut env,
+            "",
+            "",
+            "agent",
+            Some("/usr/bin/loom hook --event session-start"),
+        )
+        .unwrap();
+        let config = codex_environment_config(&env);
+        assert_eq!(
+            config["hooks"]["SessionStart"].as_array().unwrap().len(),
+            3,
+            "the hook merge is idempotent: {config}"
+        );
+
+        // A move of the Loom binary still replaces the older install.
+        configure_codex_acp(
+            &mut env,
+            "",
+            "",
+            "agent",
+            Some("/new/loom hook --event session-start"),
+        )
+        .unwrap();
+        let config = codex_environment_config(&env);
+        let groups = config["hooks"]["SessionStart"].as_array().unwrap();
+        assert_eq!(
+            groups.len(),
+            3,
+            "the older Loom group is replaced: {config}"
+        );
+        assert_eq!(
+            groups[2]["hooks"][0]["command"],
+            "/new/loom hook --event session-start"
+        );
+
+        // Malformed operator shapes are the operator's to fix: leave them be.
+        for hooks in [
+            json!("not an object"),
+            json!({ "SessionStart": "not an array" }),
+        ] {
+            let mut env = vec![(
+                "CODEX_CONFIG".to_string(),
+                json!({ "hooks": hooks }).to_string(),
+            )];
+            configure_codex_acp(
+                &mut env,
+                "",
+                "",
+                "agent",
+                Some("/usr/bin/loom hook --event session-start"),
+            )
+            .unwrap();
+            let config = codex_environment_config(&env);
+            assert_eq!(
+                config["hooks"], hooks,
+                "a malformed operator hooks value is left untouched: {config}"
+            );
+        }
+    }
+
+    /// A SessionStart group Loom cannot read — not an object, or its
+    /// `hooks` not an array, or no `hooks` key at all — is skipped, never
+    /// reshaped or augmented, while Loom's own hook still installs. A group
+    /// that was already empty is left alone too. This also proves the merge
+    /// cannot panic on operator config (mutable JSON indexing of a
+    /// non-object would).
+    #[test]
+    fn codex_hook_install_tolerates_malformed_operator_groups() {
+        for group in [
+            json!("oops"),
+            Value::Null,
+            json!({ "matcher": "startup" }),
+            json!({ "hooks": null }),
+            json!({ "hooks": [] }),
+        ] {
+            let mut env = vec![(
+                "CODEX_CONFIG".to_string(),
+                json!({ "hooks": { "SessionStart": [group.clone()] } }).to_string(),
+            )];
+            configure_codex_acp(
+                &mut env,
+                "",
+                "",
+                "agent",
+                Some("/usr/bin/loom hook --event session-start"),
+            )
+            .unwrap();
+            let config = codex_environment_config(&env);
+            let starts = config["hooks"]["SessionStart"].as_array().unwrap();
+            assert_eq!(
+                starts[0], group,
+                "the operator's group is untouched, keys and all: {config}"
+            );
+            assert_eq!(starts.len(), 2, "Loom's own group still installs: {config}");
+            assert_eq!(
+                starts[1]["hooks"][0]["command"],
+                "/usr/bin/loom hook --event session-start"
+            );
+        }
+    }
+
+    /// The suffix predicate recognizes any Loom binary — including a moved
+    /// one — but not a foreign hook whose name merely ends the same way.
+    #[test]
+    fn codex_session_hook_predicate_requires_a_loom_binary() {
+        for command in [
+            "/old/loom hook --event session-start",
+            "loom hook --event session-start",
+            "C:\\tools\\loom.exe hook --event session-start",
+        ] {
+            assert!(
+                crate::harnesses::codex::is_session_hook(command),
+                "{command} is Loom's own hook"
+            );
+        }
+        for command in [
+            "myhook --event session-start",
+            "/opt/hooks/hook --event session-start",
+            "hook --event session-start",
+            "loom hook --event session-start --extra",
+        ] {
+            assert!(
+                !crate::harnesses::codex::is_session_hook(command),
+                "{command} is not Loom's to replace"
+            );
+        }
+    }
+
+    /// Only the harness registry decides the session-start injection: codex
+    /// declares the SessionStart hook, opencode loads the re-orientation
+    /// plugin, and every other harness (and a custom adapter) takes neither.
+    #[test]
+    fn only_the_registry_decides_session_context_injection() {
+        use crate::agent_kind::BuiltinAgentKind;
+        for harness in crate::harnesses::all() {
+            match harness.kind() {
+                BuiltinAgentKind::Codex => {
+                    assert_eq!(
+                        harness.session_hook("/usr/bin/loom").as_deref(),
+                        Some("/usr/bin/loom hook --event session-start")
+                    );
+                    assert!(!harness.session_plugin());
+                }
+                BuiltinAgentKind::OpenCode => {
+                    assert_eq!(harness.session_hook("/usr/bin/loom"), None);
+                    assert!(harness.session_plugin());
+                }
+                kind => {
+                    assert_eq!(
+                        harness.session_hook("/usr/bin/loom"),
+                        None,
+                        "{} declares no session hook",
+                        kind.as_str()
+                    );
+                    assert!(
+                        !harness.session_plugin(),
+                        "{} loads no session plugin",
+                        kind.as_str()
+                    );
+                }
+            }
+        }
+    }
+
+    /// Only Codex declares the hook-review plan; every other harness (and a
+    /// custom adapter) must keep the default of no review.
+    #[test]
+    fn only_codex_reviews_hook_trust() {
+        for harness in crate::harnesses::all() {
+            let plan = harness.hook_trust();
+            if harness.kind() == crate::agent_kind::BuiltinAgentKind::Codex {
+                let plan = plan.expect("codex reviews hook trust");
+                assert_eq!(plan.list_method, "_codex/hooks/list");
+                assert_eq!(plan.trust_method, "_codex/hooks/trust");
+            } else {
+                assert!(
+                    plan.is_none(),
+                    "{} must not declare a hook-review plan",
+                    harness.kind().as_str()
+                );
+            }
+        }
+    }
+
+    /// The trust selection takes exactly the launch's installed hook command,
+    /// and only while it still awaits review: an operator's own hook, a
+    /// lookalike command from another binary, an already-trusted entry, and a
+    /// policy-managed entry are all left alone.
+    #[test]
+    fn codex_hook_trust_selects_only_the_installed_hook() {
+        let plan = crate::harnesses::for_kind(crate::agent_kind::BuiltinAgentKind::Codex)
+            .hook_trust()
+            .expect("codex reviews hook trust");
+        let loom = "/usr/bin/loom hook --event session-start";
+        let listed = json!({
+            "hooks": [
+                { "key": "op", "command": "welcome.sh", "trustStatus": "untrusted",
+                  "currentHash": "sha256:op" },
+                { "key": "lookalike", "command": "/other/loom hook --event session-start",
+                  "trustStatus": "untrusted", "currentHash": "sha256:lookalike" },
+                { "key": "trusted", "command": loom, "trustStatus": "trusted",
+                  "currentHash": "sha256:trusted" },
+                { "key": "managed", "command": loom, "trustStatus": "managed",
+                  "currentHash": "sha256:managed" },
+                { "key": "loom-0-0", "command": loom, "trustStatus": "untrusted",
+                  "currentHash": "sha256:loom" },
+            ],
+        });
+        let pending = (plan.select)(&listed, loom);
+        assert_eq!(
+            pending.len(),
+            1,
+            "only the installed hook is selected: {pending:?}"
+        );
+        assert_eq!(
+            pending[0],
+            json!({ "key": "loom-0-0", "currentHash": "sha256:loom" }),
+            "a trust entry carries exactly the key and hash"
+        );
+        let params = (plan.trust_params)("/ws", &pending);
+        assert_eq!(params["cwd"], "/ws");
+        assert_eq!(params["hooks"], json!(pending));
+        assert!((plan.is_trusted)(&json!({ "trusted": true })));
+        assert!(!(plan.is_trusted)(&json!({ "trusted": false })));
+    }
+
+    /// A Weaver launch of the builtin opencode writes the re-orientation
+    /// plugin into the session's run directory and loads it by merging its
+    /// path into the operator's `OPENCODE_CONFIG_CONTENT` — into whichever
+    /// plugin array the operator already uses, so both layers keep loading.
+    /// An unparseable operator value is left untouched (the launch continues
+    /// without the plugin) rather than corrupting the adapter's config.
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn opencode_weaver_launch_loads_the_reorientation_plugin() {
+        let home = tempfile::tempdir().unwrap();
+        // The plugin writes through the weaver home, so pin it for this test
+        // and restore the ambient value on the way out (even on a panic).
+        struct RestoreWeaverHome(Option<std::ffi::OsString>);
+        impl Drop for RestoreWeaverHome {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(value) => std::env::set_var("WEAVER_HOME", value),
+                    None => std::env::remove_var("WEAVER_HOME"),
+                }
+            }
+        }
+        let _restore = RestoreWeaverHome(std::env::var_os("WEAVER_HOME"));
+        std::env::set_var("WEAVER_HOME", home.path());
+        let db = crate::db::connect_in_memory().await.unwrap();
+        let work_dir = tempfile::tempdir().unwrap();
+
+        async fn launch(
+            db: &crate::db::Db,
+            work_dir: &std::path::Path,
+            extra_env: &[(String, String)],
+            prelude: &str,
+        ) -> anyhow::Result<AcpLaunch> {
+            build_acp_launch(
+                db,
+                &AcpLaunchSpec {
+                    session_id: "s-opencode",
+                    branch_id: "b-opencode",
+                    runtime: "opencode",
+                    work_dir,
+                    server_addr: "127.0.0.1:7878",
+                    model: "",
+                    effort: "",
+                    fast: "",
+                    goal_file: None,
+                    primer_file: None,
+                    extra_env,
+                    env_clear: false,
+                    mode: "build",
+                    mode_from_live: false,
+                    prelude,
+                    restricted: false,
+                    allowed_tools: "[]",
+                    mcp_access: r#"{"selection":{"mode":"none","groups":[]},"capability_sets":[],"custom_servers":[]}"#,
+                    custom: None,
+                },
+                AcpOpen::Fresh,
+            )
+            .await
+        }
+
+        let content_of = |result: &AcpLaunch| {
+            result
+                .env
+                .iter()
+                .find(|(name, _)| name == "OPENCODE_CONFIG_CONTENT")
+                .map(|(_, value)| value.clone())
+        };
+
+        // No operator config: the plugin loads through a fresh one.
+        let result = launch(&db, work_dir.path(), &[], "weaver").await.unwrap();
+        let config: Value = serde_json::from_str(&content_of(&result).unwrap()).unwrap();
+        let plugin = config["plugins"][0].as_str().unwrap().to_string();
+        assert!(
+            plugin.ends_with("/opencode-plugin"),
+            "the plugin directory is referenced absolutely: {plugin}"
+        );
+
+        // The plugin file itself: the session's loom binary and the compact
+        // source that drives the same replay Claude Code's hook produces.
+        let index =
+            std::fs::read_to_string(std::path::Path::new(&plugin).join("index.js")).unwrap();
+        assert!(index.contains("session.compaction.ended"));
+        assert!(index.contains("source: \"compact\""));
+        assert!(index.contains("\"session-start\""));
+
+        // The interpolated plugin must parse: the binary path lands in a JSON
+        // string literal, so a path with quotes or backslashes stays valid JS.
+        let output = std::process::Command::new("node")
+            .arg("--check")
+            .arg(std::path::Path::new(&plugin).join("index.js"))
+            .output()
+            .expect("node --check runs");
+        assert!(
+            output.status.success(),
+            "the generated plugin must be valid JS: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        // An operator's legacy `plugin` array keeps its key.
+        let legacy: Vec<(String, String)> = vec![(
+            "OPENCODE_CONFIG_CONTENT".to_string(),
+            r#"{"plugin":["@vendor/extension"]}"#.to_string(),
+        )];
+        let result = launch(&db, work_dir.path(), &legacy, "weaver")
+            .await
+            .unwrap();
+        let config: Value = serde_json::from_str(&content_of(&result).unwrap()).unwrap();
+        assert_eq!(config["plugin"][0], "@vendor/extension");
+        assert_eq!(config["plugin"][1], plugin);
+
+        // A current `plugins` array is appended to, not replaced.
+        let current: Vec<(String, String)> = vec![(
+            "OPENCODE_CONFIG_CONTENT".to_string(),
+            r#"{"plugins":["@vendor/extension"]}"#.to_string(),
+        )];
+        let result = launch(&db, work_dir.path(), &current, "weaver")
+            .await
+            .unwrap();
+        let config: Value = serde_json::from_str(&content_of(&result).unwrap()).unwrap();
+        assert_eq!(config["plugins"][0], "@vendor/extension");
+        assert_eq!(config["plugins"][1], plugin);
+
+        // A non-weaver prelude never touches the operator's config.
+        let bare = launch(&db, work_dir.path(), &legacy, "none").await.unwrap();
+        assert_eq!(
+            content_of(&bare).as_deref(),
+            Some(r#"{"plugin":["@vendor/extension"]}"#)
+        );
+
+        // An unparseable operator value is left exactly as supplied.
+        let broken: Vec<(String, String)> = vec![(
+            "OPENCODE_CONFIG_CONTENT".to_string(),
+            "not json".to_string(),
+        )];
+        let result = launch(&db, work_dir.path(), &broken, "weaver")
+            .await
+            .unwrap();
+        assert_eq!(content_of(&result).as_deref(), Some("not json"));
+    }
+
+    /// The plugin's loom path is interpolated as a JSON string literal, so a
+    /// binary path with quotes or backslashes — a Windows install — still
+    /// yields valid JS the plugin loader accepts.
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn opencode_plugin_escapes_the_loom_binary_path() {
+        struct RestoreWeaverHome(Option<std::ffi::OsString>);
+        impl Drop for RestoreWeaverHome {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(value) => std::env::set_var("WEAVER_HOME", value),
+                    None => std::env::remove_var("WEAVER_HOME"),
+                }
+            }
+        }
+        let home = tempfile::tempdir().unwrap();
+        let _restore = RestoreWeaverHome(std::env::var_os("WEAVER_HOME"));
+        std::env::set_var("WEAVER_HOME", home.path());
+
+        let nasty = r#"C:\Users\Weaver "beta"\loom.exe"#;
+        let mut env = Vec::new();
+        crate::harnesses::opencode::configure_acp(&mut env, "s-escape", nasty)
+            .await
+            .unwrap();
+        let index = crate::db::run_dir("s-escape")
+            .join("opencode-plugin")
+            .join("index.js");
+        let source = std::fs::read_to_string(&index).unwrap();
+        assert!(
+            source.contains(r#""C:\\Users\\Weaver \"beta\"\\loom.exe""#),
+            "the path is escaped as a JS string literal: {source}"
+        );
+        let output = std::process::Command::new("node")
+            .arg("--check")
+            .arg(&index)
+            .output()
+            .expect("node --check runs");
+        assert!(
+            output.status.success(),
+            "a Windows-style path must not corrupt the plugin: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]
     fn codex_acp_only_agent_mode_sets_a_default_reviewer() {
         for mode in ["read-only", "agent-full-access"] {
             let mut env = Vec::new();
-            configure_codex_acp(&mut env, "", "", mode).unwrap();
+            configure_codex_acp(&mut env, "", "", mode, None).unwrap();
             let config: Value = serde_json::from_str(&env[0].1).unwrap();
             assert!(
                 config.get("approvals_reviewer").is_none(),
