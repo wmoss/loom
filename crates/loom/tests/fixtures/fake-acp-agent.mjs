@@ -32,6 +32,22 @@
 //   permission:NAME      a session/request_permission that BLOCKS the turn until the
 //                        client answers (exercises both auto-answer and REST-answer)
 //   file-permission:PATH an Antigravity-style request with one-shot options only
+//   elicit-form:MSG      an elicitation/create (mode form) that BLOCKS the turn until
+//                        the client answers, then echoes the action (and accepted
+//                        content) back as an agent chunk — exercises the REST answer
+//   elicit-hold:MSG      the same request, left pending (no await) so a later token
+//                        can cancel it or the turn can end around it
+//   elicit-req-hold:MSG  the same held question without sessionId (request-scoped):
+//                        turn cancellation must leave it pending and answerable
+//   elicit-date:MSG      a held question with a single date-time field, echoed back
+//                        when answered — pins the RFC3339 cross-layer contract
+//   elicit-log           echo every elicitation answer the client put on the wire
+//   cancel-elicitation   send $/cancel_request for the most recent elicitation,
+//                        then echo the outcome as an agent chunk
+//   elicit-url:MSG       an elicitation/create with the unsupported "url" mode; the
+//                        client must answer -32602 and the turn must continue past it
+//   capabilities         echo the clientCapabilities.elicitation the client sent at
+//                        initialize, as an agent chunk (capability gating)
 //   unsupported         send a request the client does not implement (fs/read_text_file)
 //                        and echo the client's answer back as an agent chunk — pins
 //                        that the answer arrived and the turn continued past it
@@ -74,6 +90,8 @@ const steeringQueue = [];
 let promptEpoch = 0;
 let promptResources = [];
 let poisoned = false;
+let clientElicitationCapabilities = null;
+let lastElicitationId = 0;
 const singlePrompt = process.env.FAKE_ACP_SINGLE_PROMPT === "1";
 const setupUnavailableAttempts = Number(process.env.FAKE_ACP_UNAVAILABLE_ATTEMPTS || "0");
 let setupAttempts = 0;
@@ -215,6 +233,53 @@ function askPermission(name, { file = false } = {}) {
     params: { sessionId, toolCall, options },
   });
   return p;
+}
+
+// An elicitation/create the client renders as a form. Resolves when the
+// client answers; the resolver receives `{ result, error }` so a rejected
+// request (unsupported mode) can be told apart from an answered one. Every
+// answer is also recorded so `elicit-log` can prove what the client put on
+// the wire. `options.requestScoped` omits `sessionId` (the question may
+// outlive the turn); `options.schema` overrides the default form.
+const elicitationAnswers = [];
+function askElicitation(message, mode, options = {}) {
+  const reqId = 30000 + Math.floor(Math.random() * 1000);
+  lastElicitationId = reqId;
+  const p = new Promise((resolve) => pending.set(reqId, resolve));
+  const tracked = p.then((answer) => {
+    elicitationAnswers.push(answer?.error ? `error:${answer.error.code}` : answer.action);
+    return answer;
+  });
+  const request = {
+    jsonrpc: JSONRPC,
+    id: reqId,
+    method: "elicitation/create",
+    params:
+      mode === "url"
+        ? { sessionId, mode, message, url: "https://example.test/complete", requestId: "fake-url" }
+        : {
+            mode,
+            message,
+            requestedSchema: options.schema ?? {
+              type: "object",
+              properties: {
+                approach: {
+                  type: "string",
+                  title: "Approach",
+                  oneOf: [
+                    { const: "extend", title: "Extend the existing control" },
+                    { const: "replace", title: "Replace with the new checkbox" },
+                  ],
+                },
+                notes: { type: "string", title: "Additional context" },
+              },
+              required: ["approach"],
+            },
+          },
+  };
+  if (mode !== "url" && !options.requestScoped) request.params.sessionId = sessionId;
+  send(request);
+  return tracked;
 }
 
 // A request the client does not implement: it must answer method-not-found,
@@ -448,6 +513,72 @@ async function runToken(tok) {
     if (!outcome || !outcome.outcome || outcome.outcome.outcome === "cancelled") {
       cancelled = true;
     }
+  } else if (tok.startsWith("elicit-form:")) {
+    const answer = await askElicitation(tok.slice("elicit-form:".length), "form");
+    const summary = answer.error
+      ? `elicit error: ${answer.error.code}`
+      : `elicit answered: ${answer.action}${answer.content ? " " + JSON.stringify(answer.content) : ""}`;
+    notify({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: summary },
+    });
+  } else if (tok.startsWith("elicit-hold:")) {
+    // Sent without awaiting: the question stays pending while later tokens
+    // run, so a cancellation or turn end can arrive around it.
+    askElicitation(tok.slice("elicit-hold:".length), "form");
+  } else if (tok.startsWith("elicit-req-hold:")) {
+    // The same held question, but request-scoped (no sessionId): turn
+    // cancellation must leave it pending and answerable.
+    askElicitation(tok.slice("elicit-req-hold:".length), "form", { requestScoped: true });
+  } else if (tok.startsWith("elicit-date:")) {
+    // A date-time field: proves the server's RFC3339 validator accepts what
+    // the client sends, by echoing the received value back.
+    const answer = await askElicitation(tok.slice("elicit-date:".length), "form", {
+      schema: {
+        type: "object",
+        properties: {
+          when: { type: "string", title: "When", format: "date-time" },
+        },
+        required: ["when"],
+      },
+    });
+    const received = answer.error
+      ? `error: ${answer.error.code}`
+      : `when=${answer.content?.when ?? "missing"}`;
+    notify({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: `elicit-date received ${received}` },
+    });
+  } else if (tok === "elicit-log") {
+    notify({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: `elicit wire answers: ${JSON.stringify(elicitationAnswers)}` },
+    });
+  } else if (tok === "cancel-elicitation") {
+    send({
+      jsonrpc: JSONRPC,
+      method: "$/cancel_request",
+      params: { requestId: lastElicitationId },
+    });
+    notify({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "cancel-request sent" },
+    });
+  } else if (tok.startsWith("elicit-url:")) {
+    const answer = await askElicitation(tok.slice("elicit-url:".length), "url");
+    const code = answer.error ? answer.error.code : "answered";
+    notify({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: `elicit-url answered: ${code}` },
+    });
+  } else if (tok === "capabilities") {
+    notify({
+      sessionUpdate: "agent_message_chunk",
+      content: {
+        type: "text",
+        text: JSON.stringify(clientElicitationCapabilities),
+      },
+    });
   } else if (tok === "unsupported") {
     await askUnsupported();
     notify({
@@ -595,12 +726,12 @@ function handleSteering(id, params) {
 }
 
 function handleMessage(msg) {
-  // A response to one of our requests (permission)?
+  // A response to one of our requests (permission / elicitation)?
   if (msg.id !== undefined && msg.method === undefined) {
     const resolver = pending.get(msg.id);
     if (resolver) {
       pending.delete(msg.id);
-      resolver(msg.result || {});
+      resolver(msg.error ? { error: msg.error } : msg.result || {});
     }
     return;
   }
@@ -629,6 +760,8 @@ function handleMessage(msg) {
   }
   switch (msg.method) {
     case "initialize":
+      clientElicitationCapabilities =
+        (msg.params.clientCapabilities || {}).elicitation || null;
       respond(msg.id, {
         protocolVersion: 1,
         agentCapabilities: {

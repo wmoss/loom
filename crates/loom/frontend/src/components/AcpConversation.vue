@@ -42,6 +42,7 @@ import type {
   PlanEntry,
   PlanPayload,
   PermissionPayload,
+  ElicitationPayload,
   UsagePayload,
   TurnEndPayload,
   AcpMetadata,
@@ -73,6 +74,7 @@ import AgentUsage from './AgentUsage.vue';
 import TransitionProgressStrip from './TransitionProgressStrip.vue';
 import ToolContentPreview from './ToolContentPreview.vue';
 import ScrollToEndButton from './ScrollToEndButton.vue';
+import ElicitationCard from './ElicitationCard.vue';
 
 // The Conversation surface for an *ACP* session (`protocol='acp'`): typeset
 // dialogue, not chat bubbles. Serif prose for the humans and the agent; the
@@ -313,6 +315,11 @@ async function load({
 }
 
 function isDialogue(block: ChatBlock): boolean {
+  if (block.kind === 'elicitation_request') {
+    // An open question is dialogue the operator owes a reply to; it must
+    // never hide behind a burst of tool activity when pages load.
+    return (block.payload as unknown as ElicitationPayload).outcome === null;
+  }
   return (
     (block.kind === 'user_message' || block.kind === 'agent_message') &&
     !!(block.payload as unknown as UserMessagePayload | AgentMessagePayload)?.text?.trim()
@@ -1271,6 +1278,7 @@ type Row =
       turn: number;
     }
   | { type: 'permission'; key: string; perm: PermissionPayload }
+  | { type: 'elicitation'; key: string; elicitation: ElicitationPayload }
   | { type: 'mode'; key: string; mode: string }
   | { type: 'handoff'; key: string; handoff: HandoffPayload };
 
@@ -1450,6 +1458,12 @@ const model = computed(() => {
         rows.push({ type: 'permission', key: k, perm });
         break;
       }
+      case 'elicitation_request': {
+        const elicitation = b.payload as unknown as ElicitationPayload;
+        flushActivity();
+        rows.push({ type: 'elicitation', key: k, elicitation });
+        break;
+      }
       case 'mode_change':
         flushActivity();
         rows.push({
@@ -1596,6 +1610,14 @@ function isActiveTool(tool: ToolCallPayload): boolean {
 const activeToolCount = computed(() => turnTools.value.filter(isActiveTool).length);
 const statusDetail = computed(() => (currentTool.value ? toolStatusDetail(currentTool.value) : ''));
 const statusLabel = computed(() => {
+  // An open agent question outranks every progress label: the agent is not
+  // working, it is waiting on the operator.
+  const openQuestion = [...blocks.values()].some(
+    (block) =>
+      block.kind === 'elicitation_request' &&
+      (block.payload as unknown as ElicitationPayload).outcome === null,
+  );
+  if (openQuestion && turnLive.value) return 'Waiting for your answer';
   const tool = currentTool.value;
   if (tool) {
     switch (tool.status) {
@@ -2248,13 +2270,21 @@ async function goToActivity(target: {
                 </div>
               </div>
 
+              <!-- Agent question — the second interactive card. -->
+              <ElicitationCard
+                v-else-if="row.type === 'elicitation'"
+                :key="row.key"
+                :elicitation="row.elicitation"
+                :session="id"
+              />
+
               <!-- Mode change — a quiet centred marker. -->
               <div v-else-if="row.type === 'mode'" class="acp-mode-note">
                 mode → {{ modeLabel(row.mode) }}
               </div>
 
               <!-- Provider boundary — the injected bootstrap stays hidden; this
-                 compact receipt is the honest journal provenance. -->
+                  compact receipt is the honest journal provenance. -->
               <div
                 v-else-if="row.type === 'handoff'"
                 class="acp-mode-note"

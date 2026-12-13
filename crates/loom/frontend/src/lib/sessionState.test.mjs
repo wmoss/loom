@@ -10,6 +10,7 @@ import {
   remedyAction,
   remedyButtonAction,
   sessionAncestry,
+  signalChips,
   transitionProgress,
 } from './sessionState.ts';
 
@@ -241,4 +242,52 @@ test('the progress strip narrates handoff, waking, and suspending only', () => {
   assert.equal(transitionProgress(withTransition('archiving', 'Removing worktree')), null);
   assert.equal(transitionProgress(withTransition('adopting', undefined)), null);
   assert.equal(transitionProgress({ status: 'running', branch: { tags: [] } }), null);
+});
+
+test('an open agent question raises non-stale attention carrying its note', () => {
+  // The question tag is machine bookkeeping for a mid-turn wait: the adapter
+  // may keep emitting frames while the operator reads, so `last_activity_at`
+  // can pass the tag's `set_at` with the question still open. It clears when
+  // the question settles (or its chip's ×) — activity never fades it, or a
+  // busy waiting agent would hide the very question it is waiting on.
+  const waiting = {
+    status: 'running',
+    last_activity_at: '2026-12-11T13:30:00Z',
+    branch: {
+      description: '',
+      tags: [
+        {
+          key: 'question',
+          value: 'attention',
+          note: 'The new request conflicts with the reviewed control. How should I proceed?',
+          set_by: 'loom',
+          set_at: '2026-12-11T12:30:00Z',
+        },
+        {
+          key: 'review',
+          value: 'attention',
+          note: 'looks stuck',
+          set_by: 'nightly-watch',
+          set_at: '2026-12-11T12:30:00Z',
+        },
+      ],
+    },
+  };
+  const signal = effectiveAttention(waiting);
+  assert.equal(signal.level, 'attention');
+  assert.equal(signal.by, 'loom');
+  assert.equal(signal.stale, false, 'the loom-owned question tag never fades');
+  assert.equal(
+    signal.note,
+    'The new request conflicts with the reviewed control. How should I proceed?',
+  );
+  assert.equal(conversationState(waiting).label, 'Needs attention');
+  // An outside mark set at the same moment does fade — the session has moved
+  // on past it — which is what makes the question tag's exemption visible
+  // rather than accidental.
+  const chips = signalChips(waiting);
+  const question = chips.find((chip) => chip.key === 'question');
+  const watch = chips.find((chip) => chip.key === 'review');
+  assert.equal(question.stale, false);
+  assert.equal(watch.stale, true, 'an outside mark the session moved on past fades');
 });

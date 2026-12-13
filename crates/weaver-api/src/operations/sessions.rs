@@ -827,6 +827,49 @@ pub mod permissions {
     }
 }
 
+pub mod elicitations {
+    //! Answering a live, in-flight ACP elicitation request (`elicitation/create`).
+    pub(super) use super::prelude;
+    pub mod answer {
+        use super::prelude::*;
+
+        /// Answer a pending in-flight ACP elicitation request: accept with
+        /// schema-validated form content, decline, or cancel.
+        /// 400 on schema validation failure, 404 for an unknown request id,
+        /// 409 when already resolved or the session has no live ACP task.
+        #[operation(
+            id = "sessions.elicitations.answer",
+            actor = User,
+            scope = Session,
+            risk = Write,
+            cli = "sessions elicitations answer"
+        )]
+        pub struct Input {
+            /// The live elicitation request id to answer.
+            #[operand(positional)]
+            pub request_id: String,
+            /// The user's disposition: `accept`, `decline`, or `cancel`.
+            pub action: ElicitationAction,
+            /// Submitted form values (JSON object) when `action = "accept"`.
+            #[operand(json)]
+            pub content: Option<serde_json::Value>,
+            /// Who is answering (defaults to the authenticated user or `manual`).
+            pub by: Option<String>,
+            #[operand(context)]
+            pub session: String,
+        }
+
+        /// Result of `sessions.elicitations.answer`.
+        #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+        pub struct AnswerElicitationResult {
+            pub resolved: bool,
+            pub action: ElicitationAction,
+        }
+
+        pub type Output = AnswerElicitationResult;
+    }
+}
+
 pub mod preview {
     use super::prelude::*;
 
@@ -1611,6 +1654,7 @@ static OPERATIONS: &[&OperationSpec] = &[
     resumption_cue::get::SPEC,
     resumption_cue::ensure::SPEC,
     permissions::answer::SPEC,
+    elicitations::answer::SPEC,
     title::regenerate::SPEC,
     title::generation::set::SPEC,
     // Non-JSON: SSE feeds and terminal websockets. Registered exactly like the

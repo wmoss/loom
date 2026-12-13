@@ -32,7 +32,7 @@ import ChangesPanel from '../components/ChangesPanel.vue';
 import { cancelSessionBacktrack, completeSessionOpen } from '../lib/workbenchMetrics';
 import { openSessionEvents, type SessionEventsHandle } from '../lib/sessionEvents';
 import { useCommandScope, type Command } from '../lib/commands';
-import { signalChips } from '../lib/sessionState';
+import { ACP_QUESTION_KEY, signalChips } from '../lib/sessionState';
 import { sessionChromeKey } from '../lib/sessionsStore';
 import {
   clearMobileSessionNavigation,
@@ -472,8 +472,17 @@ async function acknowledgeSessionAttention(): Promise<string> {
   // returning to) a session acknowledges every loud tag visible in the
   // snapshot the user opened. Lifecycle failures remain visible because they
   // are derived state rather than dismissible tags; a later tag write raises
-  // attention again through the normal event stream.
-  const keys = [...new Set(signalChips(session).map((chip) => chip.key))];
+  // attention again through the normal event stream. A loom-owned open
+  // question is the exception: it is machine bookkeeping for a mid-turn wait,
+  // cleared when the question settles (or by the chip's own ×), not an
+  // assessment to acknowledge on entry.
+  const keys = [
+    ...new Set(
+      signalChips(session)
+        .filter((chip) => !(chip.key === ACP_QUESTION_KEY && chip.by === 'loom'))
+        .map((chip) => chip.key),
+    ),
+  ];
   if (!keys.length) return '';
   const results = await Promise.allSettled(keys.map((key) => clearSessionTag(props.id, key)));
   // Re-read even after a partial failure: successful acknowledgements should

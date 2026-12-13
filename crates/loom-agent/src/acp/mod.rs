@@ -47,6 +47,7 @@
 //! `(session_id, turn, seq)`, plus upstream-id guards for tool calls and turn
 //! ends), so a replay after a loom restart re-ingests without duplicating.
 
+mod elicitation;
 mod images;
 pub mod probe;
 pub(crate) mod relay;
@@ -954,9 +955,11 @@ struct Frame {
 }
 
 enum FrameMessage {
-    /// An agent→client request. Only permission requests reach the task;
-    /// anything else is answered `method not found` in the handler.
+    /// An agent→client request. Only permission requests and form
+    /// elicitations reach the task; anything else is answered
+    /// `method not found` in the handler.
     Request {
+        method: String,
         id: Value,
         params: Value,
         responder: Responder<Value>,
@@ -1023,6 +1026,19 @@ pub enum PermAnswer {
     /// No permission request with that id (404).
     NotFound,
     /// The request was already resolved (409).
+    AlreadyResolved,
+}
+
+/// The outcome of answering an elicitation over the HTTP API.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ElicitationAnswer {
+    /// Answered — the JSON-RPC response was sent and the block resolved.
+    Ok(String),
+    /// The submitted content failed schema validation (400, per-field details).
+    Invalid(Vec<String>),
+    /// No elicitation with that id (404).
+    NotFound,
+    /// The elicitation was already resolved (409).
     AlreadyResolved,
 }
 
@@ -1227,6 +1243,30 @@ impl AcpHandle {
             .send(Command::AnswerPermission {
                 request_id,
                 option_id,
+                by,
+                reply: tx,
+            })
+            .await
+            .map_err(|_| anyhow!("acp task is gone"))?;
+        rx.await
+            .map_err(|_| anyhow!("acp task dropped the reply"))?
+    }
+
+    /// Answer a pending elicitation: accept with schema-validated form
+    /// content, decline, or cancel (dismiss).
+    pub async fn answer_elicitation(
+        &self,
+        request_id: String,
+        action: &str,
+        content: Option<Value>,
+        by: String,
+    ) -> Result<ElicitationAnswer> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(Command::AnswerElicitation {
+                request_id,
+                action: action.to_string(),
+                content,
                 by,
                 reply: tx,
             })
@@ -1646,15 +1686,19 @@ impl SessionHandler {
         // handler must pop exactly one per dispatched message, in order.
         let seq = self.seqs.pop().unwrap_or(0);
         let message = match dispatch {
-            // Loom implements only permission requests; answer anything else
-            // the agent asks for as unsupported so it never waits forever.
-            // The frame's seq is already consumed, so the pairing holds.
+            // Loom implements permission requests and form elicitations;
+            // answer anything else the agent asks for as unsupported so it
+            // never waits forever. The frame's seq is already consumed, so
+            // the pairing holds.
             Dispatch::Request(request, responder) => {
-                if request.method != method::SESSION_REQUEST_PERMISSION {
+                if request.method != method::SESSION_REQUEST_PERMISSION
+                    && request.method != method::ELICITATION_CREATE
+                {
                     return responder.respond_with_error(Error::method_not_found());
                 }
                 let id = serde_json::to_value(responder.raw_id()).map_err(Error::from)?;
                 FrameMessage::Request {
+                    method: request.method,
                     id,
                     params: request.params,
                     responder,
@@ -2060,6 +2104,13 @@ enum Command {
         by: String,
         reply: oneshot::Sender<Result<PermAnswer>>,
     },
+    AnswerElicitation {
+        request_id: String,
+        action: String,
+        content: Option<Value>,
+        by: String,
+        reply: oneshot::Sender<Result<ElicitationAnswer>>,
+    },
     SetMode {
         mode_id: String,
         by: Option<String>,
@@ -2254,6 +2305,22 @@ struct PendingPerm {
     synthetic_always_allow: bool,
 }
 
+/// An open `elicitation/create` question awaiting an operator answer. The
+/// responder is held (mutexed like `PendingPerm` — `Responder` is `!Sync`)
+/// and the frame stays un-acked until the question settles, so a replay after
+/// a loom restart redelivers it.
+struct PendingElicitation {
+    responder: Responder<Value>,
+    frame_seq: u64,
+    /// The validated form schema, kept for answer-time content validation.
+    schema: Value,
+    /// The question text, kept for the `question: attention` tag note.
+    message: String,
+    /// A session-scoped question is cancelled with the turn; a
+    /// request-scoped one may outlive it.
+    session_scoped: bool,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum TurnEndSource {
     MatchingPromptResponse,
@@ -2369,6 +2436,13 @@ struct Task {
     /// Held permission responders. `Responder` boxes a `FnOnce` that is not
     /// `Sync`, so the map is mutexed like `awaits`.
     pending_perms: Mutex<HashMap<String, PendingPerm>>,
+    /// Held elicitation responders, keyed by `id_key(&id)` like
+    /// `pending_perms`. Mutexed for the same `!Sync` reason.
+    pending_elicitations: Mutex<HashMap<String, PendingElicitation>>,
+    /// Whether this session advertises `clientCapabilities.elicitation.form`:
+    /// only an interactive, non-restricted, Loom-launched session gets one
+    /// (external-origin and automation sessions ask their questions in prose).
+    allows_elicitation: bool,
     /// Client-side "Always allow" grants recorded for this session when an
     /// adapter only offers `allow_once` / `reject_once` (e.g. `agy acp`).
     always_allowed_perms: HashSet<String>,
@@ -2440,8 +2514,18 @@ impl Task {
         bridge: relay::RelayBridge,
         events_tx: broadcast::Sender<SseEvent>,
     ) -> Result<Self> {
-        // A replacement process cannot answer the retired adapter's requests.
-        // Reattachment uses `recover` instead and keeps them replayable.
+        // A replacement adapter process cannot answer the retired adapter's
+        // questions. Reattachment uses `recover` instead and keeps them
+        // replayable.
+        for block in
+            crate::chat::cancel_open_elicitations(&state.db, &session.id, "runtime_stopped").await?
+        {
+            let _ = events_tx.send(SseEvent {
+                event: "block".to_string(),
+                data: serde_json::to_value(block)?,
+            });
+        }
+        crate::status::clear_acp_question(&state.db, &state.bus, &session.branch_id).await;
         if let Some(item) =
             crate::conversation_inbox::pending_input_delivery(&state.db, &session.id).await?
         {
@@ -2508,6 +2592,8 @@ impl Task {
             thought_buf: None,
             tools: HashMap::new(),
             pending_perms: Mutex::new(HashMap::new()),
+            pending_elicitations: Mutex::new(HashMap::new()),
+            allows_elicitation: allows_elicitation(session),
             always_allowed_perms: HashSet::new(),
             effective_mode: None,
             current_mode: None,
@@ -2649,6 +2735,8 @@ impl Task {
             thought_buf: None,
             tools: HashMap::new(),
             pending_perms: Mutex::new(HashMap::new()),
+            pending_elicitations: Mutex::new(HashMap::new()),
+            allows_elicitation: allows_elicitation(session),
             always_allowed_perms: HashSet::new(),
             // Old in-flight records have no mode. Keep that unknown rather than
             // applying a newer session selection to an older turn.
@@ -2836,8 +2924,15 @@ impl Task {
         handoff: Option<Value>,
         cmd_rx: &mut mpsc::Receiver<Command>,
     ) -> Result<()> {
-        let (prepared, _id) =
-            self.prepare_request(method::INITIALIZE, wire::initialize_params(&launch.harness))?;
+        let (prepared, _id) = self.prepare_request(
+            method::INITIALIZE,
+            wire::initialize_params_with(
+                &launch.harness,
+                wire::ClientCapabilities {
+                    elicitation_form: self.allows_elicitation,
+                },
+            ),
+        )?;
         let (res, err) = self
             .await_response(
                 Box::pin(prepared.block_task()),
@@ -3084,6 +3179,18 @@ impl Task {
                 let answer = self.answer_permission(&request_id, &option_id, &by).await;
                 let _ = reply.send(answer);
             }
+            Command::AnswerElicitation {
+                request_id,
+                action,
+                content,
+                by,
+                reply,
+            } => {
+                let answer = self
+                    .answer_elicitation(&request_id, &action, content, &by)
+                    .await;
+                let _ = reply.send(answer);
+            }
             Command::Prompt { reply, .. }
             | Command::ForcePending { reply, .. }
             | Command::NotifyPending { reply } => {
@@ -3169,6 +3276,13 @@ impl Task {
                             }
                             Ok(pending) if self.turn_live || !pending.is_empty() => {
                                 let _ = reply.send(Err(anyhow!("cannot hand off while a turn or queued prompt is active")));
+                            }
+                            Ok(_)
+                                if !self.pending_elicitations.lock().unwrap().is_empty() =>
+                            {
+                                let _ = reply.send(Err(anyhow!(
+                                    "cannot hand off while an agent question is awaiting an answer"
+                                )));
                             }
                             Ok(_) => match chat::max_turn_seq(&self.db, &self.session_id).await {
                                 Ok(snapshot) => {
@@ -3318,18 +3432,30 @@ impl Task {
                     if let Err(e) = self.handle_notification(seq, params).await {
                         tracing::warn!(session = %self.session_id, error = %e, "bad session/update");
                     }
+                } else if name == method::CANCEL_REQUEST {
+                    self.handle_cancel_request(params).await;
                 }
             }
             FrameMessage::Request {
+                method: name,
                 id,
                 params,
                 responder,
-                ..
             } => {
-                // Only permission requests reach the task; the connection
-                // answers every other agent request as unsupported.
-                if let Err(e) = self.handle_permission(seq, id, params, responder).await {
-                    tracing::warn!(session = %self.session_id, error = %e, "bad request_permission");
+                // Only permission requests and elicitations reach the task;
+                // the connection answers every other agent request inline.
+                let result = if name == method::SESSION_REQUEST_PERMISSION {
+                    self.handle_permission(seq, id, params, responder).await
+                } else {
+                    self.handle_elicitation(seq, id, params, responder).await
+                };
+                if let Err(e) = result {
+                    tracing::warn!(
+                        session = %self.session_id,
+                        method = %name,
+                        error = %e,
+                        "bad agent request"
+                    );
                 }
             }
             FrameMessage::Response { id, raw, router } => {
@@ -3981,6 +4107,9 @@ impl Task {
                     .as_ref()
                     .is_some_and(|inflight| inflight.review_id.is_some()))
             || !self.registry.is_current(&self.session_id, self.generation)
+            // An open agent question holds the turn for the operator: no
+            // auto-interrupt, no steering, while they read or fill the form.
+            || (forced_key.is_none() && !self.pending_elicitations.lock().unwrap().is_empty())
         {
             return Ok(false);
         }
@@ -4732,6 +4861,347 @@ impl Task {
         Ok(PermAnswer::Ok)
     }
 
+    // -- elicitations -------------------------------------------------------
+
+    /// An inbound `elicitation/create`. Journal the question (or replay a
+    /// known one), hold the responder, and raise the `question: attention`
+    /// tag. The frame stays un-acked until the question settles, so a replay
+    /// after a loom restart redelivers it without duplicating the block.
+    async fn handle_elicitation(
+        &mut self,
+        seq: u64,
+        id: Value,
+        params: Value,
+        responder: Responder<Value>,
+    ) -> Result<()> {
+        let req_key = id_key(&id);
+        let params: wire::CreateElicitationParams = match serde_json::from_value(params) {
+            Ok(params) => params,
+            Err(_) => {
+                // A malformed request must never stall the adapter.
+                let _ =
+                    responder.respond_with_error(agent_client_protocol::Error::invalid_params());
+                let _ = self.maybe_ack().await;
+                return Ok(());
+            }
+        };
+        self.flush_buf().await;
+        match crate::chat::elicitation_outcome(&self.db, &self.session_id, &req_key)
+            .await
+            .inspect_err(|_| self.journal_failed = true)?
+        {
+            crate::chat::ElicitationOutcome::Resolved { action, content } => {
+                // Already answered before a crash: re-send the stored answer.
+                let response = match action.as_str() {
+                    "accept" => wire::elicitation_accept(content),
+                    "decline" => wire::elicitation_decline(),
+                    _ => wire::elicitation_cancel(),
+                };
+                let _ = responder.respond(response);
+                let _ = self.maybe_ack().await;
+                // A crash can land between the durable resolve and the tag
+                // reconcile; the replay closes that gap so no loom-owned
+                // question tag outlives its settled question.
+                self.reconcile_question_tag().await;
+            }
+            crate::chat::ElicitationOutcome::Open => {
+                // The adapter stayed alive across the loom restart and its
+                // still-open question replayed: re-adopt the new responder
+                // without journaling a duplicate block.
+                self.pending_elicitations.lock().unwrap().insert(
+                    req_key,
+                    PendingElicitation {
+                        responder,
+                        frame_seq: seq,
+                        schema: params
+                            .requested_schema
+                            .clone()
+                            .unwrap_or_else(|| json!({ "type": "object", "properties": {} })),
+                        message: params.message.clone(),
+                        session_scoped: params.session_scoped(),
+                    },
+                );
+                self.reconcile_question_tag().await;
+            }
+            crate::chat::ElicitationOutcome::Unknown => {
+                if !self.allows_elicitation {
+                    // Defensive: a session that never advertised elicitation
+                    // declines rather than stranding the adapter, and
+                    // journals the exchange as already settled so the
+                    // transcript shows what was declined.
+                    let outcome = crate::chat::elicitation_outcome_payload(
+                        "decline",
+                        None,
+                        "loom",
+                        Some("policy_declined"),
+                    );
+                    let payload = json!({
+                        "request_id": req_key,
+                        "mode": params.mode,
+                        "message": params.message,
+                        "tool_call_id": params.tool_call_id,
+                        "requested_schema": params.requested_schema.clone().unwrap_or(Value::Null),
+                        "outcome": outcome,
+                    });
+                    self.journal_block(kind::ELICITATION_REQUEST, payload).await;
+                    let _ = responder.respond(wire::elicitation_decline());
+                    let _ = self.maybe_ack().await;
+                    return Ok(());
+                }
+                if params.mode != "form" {
+                    let _ = responder
+                        .respond_with_error(agent_client_protocol::Error::invalid_params());
+                    let _ = self.maybe_ack().await;
+                    return Ok(());
+                }
+                let Some(schema) = params.requested_schema.as_ref().filter(|s| !s.is_null()) else {
+                    let _ = responder
+                        .respond_with_error(agent_client_protocol::Error::invalid_params());
+                    let _ = self.maybe_ack().await;
+                    return Ok(());
+                };
+                if let Err(reason) = elicitation::check_schema(schema) {
+                    tracing::warn!(
+                        session = %self.session_id,
+                        %reason,
+                        "malformed elicitation schema"
+                    );
+                    let _ = responder
+                        .respond_with_error(agent_client_protocol::Error::invalid_params());
+                    let _ = self.maybe_ack().await;
+                    return Ok(());
+                }
+                let payload = json!({
+                    "request_id": req_key,
+                    "mode": "form",
+                    "message": params.message,
+                    "tool_call_id": params.tool_call_id,
+                    "requested_schema": schema,
+                    "outcome": Value::Null,
+                });
+                self.journal_block(kind::ELICITATION_REQUEST, payload.clone())
+                    .await;
+                if self.journal_failed {
+                    return Ok(());
+                }
+                self.pending_elicitations.lock().unwrap().insert(
+                    req_key,
+                    PendingElicitation {
+                        responder,
+                        frame_seq: seq,
+                        schema: schema.clone(),
+                        message: payload["message"].as_str().unwrap_or_default().to_string(),
+                        session_scoped: params.session_scoped(),
+                    },
+                );
+                self.reconcile_question_tag().await;
+            }
+        }
+        Ok(())
+    }
+
+    /// Answer an open elicitation over the API: accept with schema-validated
+    /// content, decline, or cancel (dismiss). A validation failure leaves the
+    /// question open and answerable.
+    async fn answer_elicitation(
+        &mut self,
+        request_id: &str,
+        action: &str,
+        content: Option<Value>,
+        by: &str,
+    ) -> Result<ElicitationAnswer> {
+        let content = content.or_else(|| (action == "accept").then(|| json!({})));
+        if action == "accept" {
+            let schema = self
+                .pending_elicitations
+                .lock()
+                .unwrap()
+                .get(request_id)
+                .map(|pending| pending.schema.clone());
+            if let Some(schema) = schema {
+                if let Err(details) =
+                    elicitation::validate_answer(&schema, content.as_ref().unwrap_or(&Value::Null))
+                {
+                    return Ok(ElicitationAnswer::Invalid(details));
+                }
+            }
+        }
+        let Some(pending) = self.pending_elicitations.lock().unwrap().remove(request_id) else {
+            return Ok(
+                match crate::chat::elicitation_outcome(&self.db, &self.session_id, request_id)
+                    .await?
+                {
+                    crate::chat::ElicitationOutcome::Resolved { .. } => {
+                        ElicitationAnswer::AlreadyResolved
+                    }
+                    _ => ElicitationAnswer::NotFound,
+                },
+            );
+        };
+        let response = match action {
+            "accept" => wire::elicitation_accept(content.clone()),
+            "decline" => wire::elicitation_decline(),
+            "cancel" => wire::elicitation_cancel(),
+            other => bail!("unknown elicitation action {other:?}"),
+        };
+        self.settle_elicitation(
+            request_id,
+            Some(pending.responder),
+            response,
+            action,
+            if action == "accept" { content } else { None },
+            by,
+            None,
+        )
+        .await?;
+        Ok(ElicitationAnswer::Ok(action.to_string()))
+    }
+
+    /// Resolve one elicitation everywhere it lives. The durable settlement
+    /// comes first — journal block, attention tag, ack watermark — with the
+    /// wire response last, so a transport that dies mid-answer never strands
+    /// a half-settled question. `reason` names a non-interactive settlement
+    /// (with `by` = loom); a human answer passes the answerer and no reason.
+    #[allow(clippy::too_many_arguments)]
+    async fn settle_elicitation(
+        &mut self,
+        request_id: &str,
+        responder: Option<Responder<Value>>,
+        response: Value,
+        action: &str,
+        content: Option<Value>,
+        by: &str,
+        reason: Option<&str>,
+    ) -> Result<()> {
+        let outcome =
+            crate::chat::elicitation_outcome_payload(action, content.as_ref(), by, reason);
+        if let Some(view) =
+            crate::chat::resolve_elicitation(&self.db, &self.session_id, request_id, outcome)
+                .await
+                .inspect_err(|_| self.journal_failed = true)?
+        {
+            self.emit("block", serde_json::to_value(&view).unwrap_or(Value::Null));
+        }
+        self.reconcile_question_tag().await;
+        if let Err(error) = self.maybe_ack().await {
+            tracing::warn!(session = %self.session_id, error = %error, "acp ack failed");
+        }
+        if let Some(responder) = responder {
+            let _ = responder.respond(response);
+        }
+        Ok(())
+    }
+
+    /// An inbound `$/cancel_request`: the agent abandoned its own question.
+    /// An unknown or already-settled id is ignored silently per the ACP spec.
+    async fn handle_cancel_request(&mut self, params: Value) {
+        let Ok(cancel) = serde_json::from_value::<wire::CancelRequestParams>(params) else {
+            return;
+        };
+        let req_key = id_key(&cancel.request_id);
+        let Some(pending) = self.pending_elicitations.lock().unwrap().remove(&req_key) else {
+            return;
+        };
+        if let Err(error) = self
+            .settle_elicitation(
+                &req_key,
+                Some(pending.responder),
+                wire::elicitation_cancel(),
+                "cancel",
+                None,
+                "loom",
+                Some("agent_cancelled"),
+            )
+            .await
+        {
+            tracing::warn!(
+                session = %self.session_id,
+                error = %error,
+                "could not settle agent-cancelled elicitation"
+            );
+        }
+    }
+
+    /// Cancel the pending elicitations this caller owns. Turn cancellation
+    /// cancels the session-scoped questions only — a request-scoped one
+    /// outlives the turn — and answers the still-live adapter on the wire
+    /// with `{action: "cancel"}`, as the spec requires of a client that
+    /// settles a pending question itself. An agent exit drains all of them
+    /// and does not answer on the wire, because pushing a response onto a
+    /// transport whose peer has died makes the crate tear the connection
+    /// down and cancel the exit path mid-flight. The journal is the durable
+    /// answer either way; the dropped responder's automatic `-32800` is
+    /// inert on a dead socket.
+    async fn cancel_pending_elicitations(
+        &mut self,
+        reason: &str,
+        session_scoped_only: bool,
+        respond: bool,
+    ) {
+        // Partition, never drain: an unmatched entry stays in the map, so a
+        // request-scoped question survives a turn cancel and can still be
+        // answered through the API — and replayed after a crash.
+        let cancelled: Vec<(String, PendingElicitation)> = {
+            let mut pending = self.pending_elicitations.lock().unwrap();
+            let owned: Vec<String> = pending
+                .iter()
+                .filter(|(_, pending)| !session_scoped_only || pending.session_scoped)
+                .map(|(key, _)| key.clone())
+                .collect();
+            owned
+                .into_iter()
+                .filter_map(|key| pending.remove(&key).map(|entry| (key, entry)))
+                .collect()
+        };
+        for (req_key, pending) in cancelled {
+            let responder = if respond {
+                Some(pending.responder)
+            } else {
+                None
+            };
+            if let Err(error) = self
+                .settle_elicitation(
+                    &req_key,
+                    responder,
+                    wire::elicitation_cancel(),
+                    "cancel",
+                    None,
+                    "loom",
+                    Some(reason),
+                )
+                .await
+            {
+                tracing::warn!(
+                    session = %self.session_id,
+                    error = %error,
+                    "could not settle cancelled elicitation"
+                );
+            }
+        }
+    }
+
+    /// Keep the `question: attention` tag in step with the pending set: the
+    /// earliest remaining question's first line is the note, and an empty
+    /// set clears the tag.
+    async fn reconcile_question_tag(&self) {
+        let note = {
+            let pending = self.pending_elicitations.lock().unwrap();
+            pending
+                .values()
+                .min_by_key(|pending| pending.frame_seq)
+                .map(|pending| question_tag_note(&pending.message))
+        };
+        match note {
+            Some(note) => {
+                crate::status::raise_acp_question(&self.db, &self.bus, &self.branch_id, &note)
+                    .await;
+            }
+            None => {
+                crate::status::clear_acp_question(&self.db, &self.bus, &self.branch_id).await;
+            }
+        }
+    }
+
     // -- commands -----------------------------------------------------------
 
     async fn cancel_live_turn(&mut self, source: TurnEndSource) -> Result<()> {
@@ -4745,6 +5215,9 @@ impl Task {
                 method::SESSION_CANCEL,
                 wire::cancel_params(&self.acp_session_id),
             )?);
+        // Answer the wire only while it can still accept a response: a failed
+        // cancel notification means the transport is already going away.
+        let may_respond = result.is_ok();
         if result.is_ok() && self.turn_live {
             self.automatic_dispatch_paused = source != TurnEndSource::UpdatePolicyCancellation;
             // The adapter's interrupt notice belongs to the cancelled turn
@@ -4759,6 +5232,12 @@ impl Task {
             // settling locally. A replacement prompt dispatched before that
             // response can be rejected as "already has an active prompt".
             self.await_cancelled_prompt().await;
+            // A session-scoped question dies with the turn; the agent's own
+            // `$/cancel_request` during the drain above already settled any
+            // compliant adapter's request. Whatever is still open gets the
+            // spec's client-side `{action: "cancel"}` on the wire.
+            self.cancel_pending_elicitations("turn_cancelled", true, may_respond)
+                .await;
             // Cancellation is a client-owned boundary. Some adapters still do
             // not answer the cancelled prompt, so settle the journal and
             // lifecycle after the response or the settle timeout.
@@ -4773,6 +5252,8 @@ impl Task {
         // ACP requires the client to answer every pending permission request
         // with the `cancelled` outcome when it cancels a turn.
         self.cancel_pending_permissions().await;
+        self.cancel_pending_elicitations("turn_cancelled", true, may_respond)
+            .await;
         Ok(result?)
     }
 
@@ -4983,6 +5464,18 @@ impl Task {
                 let ans = self.answer_permission(&request_id, &option_id, &by).await;
                 let _ = reply.send(ans);
             }
+            Command::AnswerElicitation {
+                request_id,
+                action,
+                content,
+                by,
+                reply,
+            } => {
+                let answer = self
+                    .answer_elicitation(&request_id, &action, content, &by)
+                    .await;
+                let _ = reply.send(answer);
+            }
             Command::SetMode { mode_id, by, reply } => {
                 let (prepared, id) = match self.prepare_request(
                     method::SESSION_SET_MODE,
@@ -5028,6 +5521,11 @@ impl Task {
 
     async fn on_failure(&mut self, reason: &str) {
         tracing::warn!(session = %self.session_id, reason, "acp task failed");
+        // The adapter process is gone: no responder it waited on can settle,
+        // so resolve the questions it left behind as cancelled — without
+        // answering on the wire (see cancel_pending_elicitations).
+        self.cancel_pending_elicitations("runtime_stopped", false, false)
+            .await;
         if self.inflight_delivery.is_some() {
             if let Err(error) = self
                 .settle_input_delivery(InputDeliveryDisposition::Unconfirmed)
@@ -5111,8 +5609,8 @@ impl Task {
     }
 
     /// The highest seq safe to ack: just before the earliest frame still feeding
-    /// an open buffer, live tool, or unanswered permission — else the highest
-    /// frame seen.
+    /// an open buffer, live tool, unanswered permission, or open question —
+    /// else the highest frame seen.
     fn safe_watermark(&self) -> u64 {
         let mut min_pending: Option<u64> = None;
         let mut track = |s: u64| {
@@ -5135,6 +5633,9 @@ impl Task {
         }
         for p in self.pending_perms.lock().unwrap().values() {
             track(p.frame_seq);
+        }
+        for e in self.pending_elicitations.lock().unwrap().values() {
+            track(e.frame_seq);
         }
         match min_pending {
             Some(m) => m.saturating_sub(1),
@@ -5444,6 +5945,25 @@ fn queued_prompt_text(text: &str, resources: &[Value]) -> String {
         queued.push('\n');
     }
     queued
+}
+
+/// Whether a session may surface interactive ACP elicitations. Only an
+/// interactive, non-restricted session a human launched through Loom
+/// advertises the capability — Slack/GitHub-origin sessions (agents ask in
+/// thread/comment prose), delegated children, automation runs, and warm
+/// watches never do, and a defensive guard declines any request that arrives
+/// anyway.
+fn allows_elicitation(session: &session::Session) -> bool {
+    session.origin == "user"
+        && session.class == "interactive"
+        && !session.policy_restricted
+        && session.managed_by.is_none()
+}
+
+/// The first line of an agent question, bounded for the attention tag's note.
+fn question_tag_note(message: &str) -> String {
+    let first_line = message.lines().next().unwrap_or_default().trim();
+    first_line.chars().take(120).collect()
 }
 
 /// A compaction command must own its provider turn through the normal response

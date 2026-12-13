@@ -7704,3 +7704,934 @@ async fn a_load_wake_injects_no_goal_turn_and_dispatches_the_queued_prompt() {
         .await
         .unwrap();
 }
+
+// ---------------------------------------------------------------------------
+// Elicitations — the agent→client question (`elicitation/create`).
+// ---------------------------------------------------------------------------
+
+/// The journal block payload of the first `elicitation_request` matching
+/// `message`, from a chat snapshot.
+fn elicitation_block<'a>(chat: &'a Value, message: &str) -> &'a Value {
+    chat["blocks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["kind"] == "elicitation_request" && b["payload"]["message"] == message)
+        .unwrap_or_else(|| panic!("no elicitation block for {message:?}: {chat}"))
+}
+
+async fn session_tags(ts: &TestServer, id: &str) -> Vec<Value> {
+    let view = ts
+        .client
+        .post("/api/sessions/get", json!({ "session": id }))
+        .await
+        .unwrap();
+    view["branch"]["tags"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+}
+
+async fn tag_value(ts: &TestServer, id: &str, key: &str) -> Option<String> {
+    session_tags(ts, id)
+        .await
+        .iter()
+        .find(|t| t["key"] == key)
+        .map(|t| t["value"].as_str().unwrap().to_string())
+}
+
+/// Poll until the session carries (or drops) the `question` tag — it is
+/// stamped a moment after the journal block commits, and cleared a moment
+/// after the outcome resolves.
+async fn poll_question_tag(
+    ts: &TestServer,
+    id: &str,
+    timeout: Duration,
+    expect: Option<&str>,
+) -> Option<String> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let value = tag_value(ts, id, "question").await;
+        if value.as_deref() == expect {
+            return value;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the question tag never settled on {expect:?}; last: {value:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A form question arrives, the operator answers it over REST with validated
+/// content, and the adapter's continuation proves the answer round-tripped.
+/// The `question: attention` tag is stamped while it is open and cleared once
+/// answered.
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn elicitation_answered_over_rest_round_trips_the_form() {
+    let ts = TestServer::start().await;
+    start_new(&ts, "acp-elicit", Some("default"), None).await;
+    ts.client
+        .post(
+            "/api/sessions/prompt/create",
+            json!({
+                "text": "elicit-form:The new request conflicts with the reviewed control.|say:after the answer",
+                "session": "acp-elicit",
+            }),
+        )
+        .await
+        .unwrap();
+
+    // The open question journals as a block and stamps the attention tag.
+    let chat = poll_chat(&ts, "acp-elicit", Duration::from_secs(10), |blocks| {
+        blocks
+            .iter()
+            .any(|b| b["kind"] == "elicitation_request" && b["payload"]["outcome"].is_null())
+    })
+    .await;
+    let request_id = elicitation_block(
+        &chat,
+        "The new request conflicts with the reviewed control.",
+    )["payload"]["request_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        poll_question_tag(&ts, "acp-elicit", Duration::from_secs(5), Some("attention")).await,
+        Some("attention".to_string()),
+        "the question tag is stamped while the question is open"
+    );
+    let note = session_tags(&ts, "acp-elicit")
+        .await
+        .into_iter()
+        .find(|t| t["key"] == "question")
+        .unwrap();
+    assert!(note["set_by"] == "loom");
+    assert_eq!(
+        note["note"],
+        "The new request conflicts with the reviewed control."
+    );
+
+    // A schema-invalid accept is a 400 and leaves the question open.
+    let error = ts
+        .client
+        .post(
+            "/api/sessions/elicitations/answer",
+            json!({
+                "request_id": request_id,
+                "action": "accept",
+                "content": { "notes": "missing the required approach" },
+                "session": "acp-elicit",
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("does not satisfy"), "{error}");
+    let chat = poll_chat(&ts, "acp-elicit", Duration::from_secs(5), |blocks| {
+        blocks
+            .iter()
+            .any(|b| b["kind"] == "elicitation_request" && b["payload"]["outcome"].is_null())
+    })
+    .await;
+    assert_eq!(
+        chat["live_turn"], 0,
+        "the turn is still held by the question"
+    );
+
+    // Answering an unknown id is a 404.
+    assert!(
+        ts.client
+            .post(
+                "/api/sessions/elicitations/answer",
+                json!({
+                    "request_id": "nope",
+                    "action": "decline",
+                    "session": "acp-elicit",
+                }),
+            )
+            .await
+            .is_err(),
+        "unknown elicitation id 404s"
+    );
+
+    // A valid accept resolves the question and unblocks the agent.
+    let res = ts
+        .client
+        .post(
+            "/api/sessions/elicitations/answer",
+            json!({
+                "request_id": request_id,
+                "action": "accept",
+                "content": { "approach": "extend", "notes": "keep the reviewed behavior" },
+                "session": "acp-elicit",
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res["resolved"], true);
+    assert_eq!(res["action"], "accept");
+
+    let chat = poll_chat(&ts, "acp-elicit", Duration::from_secs(10), |blocks| {
+        blocks.iter().any(|b| b["kind"] == "turn_end")
+            && blocks.iter().any(|b| {
+                b["kind"] == "agent_message"
+                    && b["payload"]["text"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("elicit answered: accept"))
+            })
+    })
+    .await;
+    let blocks = chat["blocks"].as_array().unwrap();
+    let elicitation = elicitation_block(
+        &chat,
+        "The new request conflicts with the reviewed control.",
+    );
+    assert_eq!(elicitation["payload"]["outcome"]["action"], "accept");
+    assert_eq!(elicitation["payload"]["outcome"]["automatic"], false);
+    assert_eq!(
+        elicitation["payload"]["outcome"]["content"]["approach"],
+        "extend"
+    );
+    // The agent's echo proves the JSON-RPC answer reached the adapter.
+    assert!(
+        blocks.iter().any(|b| {
+            b["kind"] == "agent_message" && b["payload"]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("elicit answered: accept {\"approach\":\"extend\",\"notes\":\"keep the reviewed behavior\"}"))
+        }),
+        "the accepted content round-tripped to the adapter: {chat}"
+    );
+    poll_question_tag(&ts, "acp-elicit", Duration::from_secs(5), None).await;
+
+    // Answering again is a 409 (already resolved).
+    assert!(
+        ts.client
+            .post(
+                "/api/sessions/elicitations/answer",
+                json!({
+                    "request_id": request_id,
+                    "action": "decline",
+                    "session": "acp-elicit",
+                }),
+            )
+            .await
+            .is_err(),
+        "a resolved elicitation 409s"
+    );
+}
+
+/// The unsupported `url` mode is rejected with -32602, journals nothing, and
+/// the turn continues past it — the seq pairing survives the error exchange.
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unsupported_elicitation_mode_is_rejected_without_stalling_the_turn() {
+    let ts = TestServer::start().await;
+    start_new(&ts, "acp-elicit-url", None, None).await;
+    ts.client
+        .post(
+            "/api/sessions/prompt/create",
+            json!({
+                "text": "elicit-url:Complete the sign-in|say:continued past the refusal",
+                "session": "acp-elicit-url",
+            }),
+        )
+        .await
+        .unwrap();
+
+    let chat = poll_chat(&ts, "acp-elicit-url", Duration::from_secs(10), |blocks| {
+        blocks.iter().any(|b| {
+            b["kind"] == "agent_message"
+                && b["payload"]["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("elicit-url answered: -32602"))
+        }) && blocks.iter().any(|b| {
+            b["kind"] == "agent_message"
+                && b["payload"]["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("continued past the refusal"))
+        }) && blocks.iter().any(|b| b["kind"] == "turn_end")
+    })
+    .await;
+    let blocks = chat["blocks"].as_array().unwrap();
+    assert_eq!(
+        count_kind(blocks, "elicitation_request"),
+        0,
+        "the unsupported request never journals: {chat}"
+    );
+    assert!(
+        blocks.iter().any(|b| {
+            b["kind"] == "agent_message"
+                && b["payload"]["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("continued past the refusal"))
+        }),
+        "the turn continued after the refusal: {chat}"
+    );
+}
+
+/// The agent's own `$/cancel_request` settles its question as cancelled and
+/// clears the attention tag.
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_cancel_request_settles_the_open_question() {
+    let ts = TestServer::start().await;
+    start_new(&ts, "acp-elicit-cancel", None, None).await;
+    ts.client
+        .post(
+            "/api/sessions/prompt/create",
+            json!({
+                "text": "elicit-hold:Abandoned question|cancel-elicitation|say:after the cancel",
+                "session": "acp-elicit-cancel",
+            }),
+        )
+        .await
+        .unwrap();
+
+    // The fake raises the question and cancels it in the same breath, so the
+    // exchange can settle before the first REST read: assert on the durable
+    // end state, not the intermediate open one.
+    let chat = poll_chat(
+        &ts,
+        "acp-elicit-cancel",
+        Duration::from_secs(10),
+        |blocks| {
+            blocks.iter().any(|b| {
+                b["kind"] == "elicitation_request"
+                    && b["payload"]["outcome"]["action"] == "cancel"
+                    && b["payload"]["outcome"]["reason"] == "agent_cancelled"
+            }) && blocks.iter().any(|b| {
+                b["kind"] == "agent_message"
+                    && b["payload"]["text"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("after the cancel"))
+            })
+        },
+    )
+    .await;
+    poll_question_tag(&ts, "acp-elicit-cancel", Duration::from_secs(5), None).await;
+    assert!(
+        !chat["blocks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["kind"] == "turn_end" && b["payload"]["stop_reason"] == "error"),
+        "the turn completed normally: {chat}"
+    );
+}
+
+/// Interrupting a turn (`session/cancel`) resolves every session-scoped
+/// question it leaves open.
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupting_a_turn_cancels_open_elicitations() {
+    let ts = TestServer::start().await;
+    start_new(&ts, "acp-elicit-interrupt", None, None).await;
+    ts.client
+        .post(
+            "/api/sessions/prompt/create",
+            json!({
+                "text": "elicit-hold:Blocked question|wait:30000",
+                "session": "acp-elicit-interrupt",
+            }),
+        )
+        .await
+        .unwrap();
+
+    poll_chat(
+        &ts,
+        "acp-elicit-interrupt",
+        Duration::from_secs(10),
+        |blocks| {
+            blocks
+                .iter()
+                .any(|b| b["kind"] == "elicitation_request" && b["payload"]["outcome"].is_null())
+        },
+    )
+    .await;
+    poll_question_tag(
+        &ts,
+        "acp-elicit-interrupt",
+        Duration::from_secs(5),
+        Some("attention"),
+    )
+    .await;
+
+    ts.client
+        .post(
+            "/api/sessions/interrupt",
+            json!({ "session": "acp-elicit-interrupt" }),
+        )
+        .await
+        .unwrap();
+
+    let chat = poll_chat(
+        &ts,
+        "acp-elicit-interrupt",
+        Duration::from_secs(10),
+        |blocks| {
+            blocks
+                .iter()
+                .any(|b| b["kind"] == "turn_end" && b["payload"]["stop_reason"] == "cancelled")
+                && blocks.iter().any(|b| {
+                    b["kind"] == "elicitation_request"
+                        && b["payload"]["outcome"]["action"] == "cancel"
+                        && b["payload"]["outcome"]["reason"] == "turn_cancelled"
+                })
+        },
+    )
+    .await;
+    assert_eq!(
+        count_kind(chat["blocks"].as_array().unwrap(), "elicitation_request"),
+        1,
+        "no duplicate question block: {chat}"
+    );
+    poll_question_tag(&ts, "acp-elicit-interrupt", Duration::from_secs(5), None).await;
+
+    // The still-live adapter received the spec's client-side
+    // `{action: "cancel"}` on the wire — a dropped responder alone would
+    // leave it waiting on a transport-level error instead.
+    ts.client
+        .post(
+            "/api/sessions/prompt/create",
+            json!({
+                "text": "elicit-log",
+                "session": "acp-elicit-interrupt",
+            }),
+        )
+        .await
+        .unwrap();
+    poll_chat(
+        &ts,
+        "acp-elicit-interrupt",
+        Duration::from_secs(10),
+        |blocks| {
+            blocks.iter().any(|b| {
+                b["kind"] == "agent_message"
+                    && b["payload"]["text"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("elicit wire answers: [\"cancel\"]"))
+            })
+        },
+    )
+    .await;
+}
+
+/// A request-scoped question outlives the turn that raised it: cancelling
+/// the turn settles the session-scoped ones only, and the survivor stays
+/// answerable through the API — with the answer delivered on the wire.
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupting_a_turn_leaves_a_request_scoped_elicitation_answerable() {
+    let ts = TestServer::start().await;
+    start_new(&ts, "acp-elicit-req", None, None).await;
+    ts.client
+        .post(
+            "/api/sessions/prompt/create",
+            json!({
+                "text": "elicit-req-hold:Outliving question|wait:30000",
+                "session": "acp-elicit-req",
+            }),
+        )
+        .await
+        .unwrap();
+
+    let chat = poll_chat(&ts, "acp-elicit-req", Duration::from_secs(10), |blocks| {
+        blocks
+            .iter()
+            .any(|b| b["kind"] == "elicitation_request" && b["payload"]["outcome"].is_null())
+    })
+    .await;
+    let request_id = elicitation_block(&chat, "Outliving question")["payload"]["request_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    poll_question_tag(
+        &ts,
+        "acp-elicit-req",
+        Duration::from_secs(5),
+        Some("attention"),
+    )
+    .await;
+
+    ts.client
+        .post(
+            "/api/sessions/interrupt",
+            json!({ "session": "acp-elicit-req" }),
+        )
+        .await
+        .unwrap();
+
+    // The turn cancels around the question, but the question itself stays
+    // open — and the attention tag with it.
+    poll_chat(&ts, "acp-elicit-req", Duration::from_secs(10), |blocks| {
+        blocks
+            .iter()
+            .any(|b| b["kind"] == "turn_end" && b["payload"]["stop_reason"] == "cancelled")
+    })
+    .await;
+    let chat = poll_chat(&ts, "acp-elicit-req", Duration::from_secs(5), |blocks| {
+        blocks
+            .iter()
+            .any(|b| b["kind"] == "elicitation_request" && b["payload"]["outcome"].is_null())
+    })
+    .await;
+    assert_eq!(
+        count_kind(chat["blocks"].as_array().unwrap(), "elicitation_request"),
+        1,
+        "no duplicate question block: {chat}"
+    );
+    assert_eq!(
+        poll_question_tag(
+            &ts,
+            "acp-elicit-req",
+            Duration::from_secs(5),
+            Some("attention")
+        )
+        .await,
+        Some("attention".to_string()),
+        "the tag tracks the still-open question"
+    );
+
+    // The survivor answers through the API after the turn ended.
+    ts.client
+        .post(
+            "/api/sessions/elicitations/answer",
+            json!({
+                "request_id": request_id,
+                "action": "accept",
+                "content": { "approach": "replace" },
+                "session": "acp-elicit-req",
+            }),
+        )
+        .await
+        .unwrap();
+    poll_chat(&ts, "acp-elicit-req", Duration::from_secs(10), |blocks| {
+        blocks.iter().any(|b| {
+            b["kind"] == "elicitation_request" && b["payload"]["outcome"]["action"] == "accept"
+        })
+    })
+    .await;
+    poll_question_tag(&ts, "acp-elicit-req", Duration::from_secs(5), None).await;
+
+    // And the answer reached the adapter over the wire.
+    ts.client
+        .post(
+            "/api/sessions/prompt/create",
+            json!({ "text": "elicit-log", "session": "acp-elicit-req" }),
+        )
+        .await
+        .unwrap();
+    poll_chat(&ts, "acp-elicit-req", Duration::from_secs(10), |blocks| {
+        blocks.iter().any(|b| {
+            b["kind"] == "agent_message"
+                && b["payload"]["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("elicit wire answers: [\"accept\"]"))
+        })
+    })
+    .await;
+}
+
+/// The RFC3339 contract holds across the wire: the browser's
+/// `datetime-local` shape (what the client must normalize before submit)
+/// is a 400, and a full RFC3339 value reaches the adapter verbatim.
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_date_time_field_round_trips_rfc3339() {
+    let ts = TestServer::start().await;
+    start_new(&ts, "acp-elicit-date", None, None).await;
+    ts.client
+        .post(
+            "/api/sessions/prompt/create",
+            json!({
+                "text": "elicit-date:When should the change go live?",
+                "session": "acp-elicit-date",
+            }),
+        )
+        .await
+        .unwrap();
+
+    let chat = poll_chat(&ts, "acp-elicit-date", Duration::from_secs(10), |blocks| {
+        blocks
+            .iter()
+            .any(|b| b["kind"] == "elicitation_request" && b["payload"]["outcome"].is_null())
+    })
+    .await;
+    let request_id = elicitation_block(&chat, "When should the change go live?")["payload"]
+        ["request_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let error = ts
+        .client
+        .post(
+            "/api/sessions/elicitations/answer",
+            json!({
+                "request_id": request_id,
+                "action": "accept",
+                "content": { "when": "2026-12-13T10:30" },
+                "session": "acp-elicit-date",
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("does not satisfy"),
+        "the datetime-local shape fails the server's RFC3339 validator: {error}"
+    );
+
+    ts.client
+        .post(
+            "/api/sessions/elicitations/answer",
+            json!({
+                "request_id": request_id,
+                "action": "accept",
+                "content": { "when": "2026-12-13T10:30:00Z" },
+                "session": "acp-elicit-date",
+            }),
+        )
+        .await
+        .unwrap();
+    poll_chat(&ts, "acp-elicit-date", Duration::from_secs(10), |blocks| {
+        blocks.iter().any(|b| {
+            b["kind"] == "agent_message"
+                && b["payload"]["text"].as_str().is_some_and(|text| {
+                    text.contains("elicit-date received when=2026-12-13T10:30:00Z")
+                })
+        })
+    })
+    .await;
+    poll_question_tag(&ts, "acp-elicit-date", Duration::from_secs(5), None).await;
+}
+
+/// A question left open across a loom-side crash replays from the un-acked
+/// watermark after re-attach, without duplicating the block, and the answer
+/// then delivers through the replayed responder.
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn crash_recovery_replays_an_open_elicitation_without_duplicates() {
+    let ts = TestServer::start().await;
+    start_new(&ts, "acp-elicit-crash", None, None).await;
+    ts.client
+        .post(
+            "/api/sessions/prompt/create",
+            json!({
+                "text": "elicit-hold:Durable question|wait:30000",
+                "session": "acp-elicit-crash",
+            }),
+        )
+        .await
+        .unwrap();
+
+    poll_chat(&ts, "acp-elicit-crash", Duration::from_secs(10), |blocks| {
+        blocks
+            .iter()
+            .any(|b| b["kind"] == "elicitation_request" && b["payload"]["outcome"].is_null())
+    })
+    .await;
+    poll_question_tag(
+        &ts,
+        "acp-elicit-crash",
+        Duration::from_secs(5),
+        Some("attention"),
+    )
+    .await;
+
+    // Simulate a loom-side crash: the adapter (and its relay) stay alive.
+    assert!(ts.state.acp.stop("acp-elicit-crash"), "a task was running");
+    acp::attach(&ts.state.acp_ctx(), "acp-elicit-crash")
+        .await
+        .expect("re-attach succeeds");
+
+    // The replay re-adopts the question without journaling a duplicate.
+    let chat = poll_chat(&ts, "acp-elicit-crash", Duration::from_secs(10), |blocks| {
+        blocks
+            .iter()
+            .any(|b| b["kind"] == "elicitation_request" && b["payload"]["outcome"].is_null())
+    })
+    .await;
+    assert_eq!(
+        count_kind(chat["blocks"].as_array().unwrap(), "elicitation_request"),
+        1,
+        "the replay did not duplicate the question block: {chat}"
+    );
+    poll_question_tag(
+        &ts,
+        "acp-elicit-crash",
+        Duration::from_secs(5),
+        Some("attention"),
+    )
+    .await;
+
+    let request_id = elicitation_block(&chat, "Durable question")["payload"]["request_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let res = ts
+        .client
+        .post(
+            "/api/sessions/elicitations/answer",
+            json!({
+                "request_id": request_id,
+                "action": "accept",
+                "content": { "approach": "replace" },
+                "session": "acp-elicit-crash",
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res["resolved"], true, "the replayed responder answers");
+    let chat = poll_chat(&ts, "acp-elicit-crash", Duration::from_secs(10), |blocks| {
+        blocks.iter().any(|b| {
+            b["kind"] == "elicitation_request" && b["payload"]["outcome"]["action"] == "accept"
+        })
+    })
+    .await;
+    assert_eq!(
+        count_kind(chat["blocks"].as_array().unwrap(), "elicitation_request"),
+        1
+    );
+    poll_question_tag(&ts, "acp-elicit-crash", Duration::from_secs(5), None).await;
+}
+
+/// An unexpected adapter exit resolves the questions it left behind, so no
+/// zombie open card survives into the settled transcript.
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_exit_cancels_open_elicitations() {
+    let ts = TestServer::start().await;
+    start_new(&ts, "acp-elicit-exit", None, None).await;
+    // The fake agent raises the question, then its process dies without
+    // answering the prompt (`burstexit`) — an unexpected adapter exit the
+    // relay reports to the live task.
+    ts.client
+        .post(
+            "/api/sessions/prompt/create",
+            json!({
+                "text": "elicit-hold:Orphaned question|burstexit:1",
+                "session": "acp-elicit-exit",
+            }),
+        )
+        .await
+        .unwrap();
+
+    // The fake raises the question and dies in the same breath, so the open
+    // state can settle before the first REST read: assert on the durable end
+    // state — the exit cancels the question — not the transient open one.
+    poll_chat(&ts, "acp-elicit-exit", Duration::from_secs(10), |blocks| {
+        blocks.iter().any(|b| {
+            b["kind"] == "elicitation_request"
+                && b["payload"]["outcome"]["action"] == "cancel"
+                && b["payload"]["outcome"]["reason"] == "runtime_stopped"
+        })
+    })
+    .await;
+    poll_question_tag(&ts, "acp-elicit-exit", Duration::from_secs(5), None).await;
+}
+
+/// Only interactive, non-restricted, Loom-launched sessions advertise
+/// elicitation; a question that arrives anyway is declined defensively.
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn external_origin_sessions_never_advertise_elicitation_and_decline_requests() {
+    let ts = TestServer::start().await;
+
+    // An eligible session advertises form mode.
+    make_session(&ts, "acp-cap-user").await;
+    acp::start(
+        &ts.state.acp_ctx(),
+        "acp-cap-user",
+        fresh_launch(&ts, None, Some("capabilities"), vec![]),
+    )
+    .await
+    .unwrap();
+    let chat = poll_chat(&ts, "acp-cap-user", Duration::from_secs(10), |blocks| {
+        blocks
+            .iter()
+            .any(|b| b["kind"] == "agent_message" && b["payload"]["text"] == "{\"form\":{}}")
+    })
+    .await;
+    assert!(
+        chat["blocks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| { b["kind"] == "agent_message" && b["payload"]["text"] == "{\"form\":{}}" }),
+        "an interactive user-origin session advertises elicitation.form: {chat}"
+    );
+
+    // A delegated child session (origin = agent) does not, and defensively
+    // declines a question it is sent anyway.
+    let branch =
+        weaver_core::branch::upsert(&ts.state.db, &ts.cwd(), "weaver/acp-cap-agent", "main")
+            .await
+            .unwrap();
+    session_mod::insert(
+        &ts.state.db,
+        &NewSession {
+            id: "acp-cap-agent".to_string(),
+            branch_id: branch.id,
+            work_dir: ts.cwd(),
+            term_session: "weaver-acp-cap-agent".to_string(),
+            agent_kind: "claude".to_string(),
+            model: String::new(),
+            effort: String::new(),
+            status: "running".to_string(),
+            github_repo: None,
+            parent_branch_id: None,
+            managed_by: None,
+            created_by: None,
+            protocol: "acp".to_string(),
+            origin: "agent".to_string(),
+            class: "interactive".to_string(),
+            tracking_issue_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    acp::start(
+        &ts.state.acp_ctx(),
+        "acp-cap-agent",
+        fresh_launch(
+            &ts,
+            None,
+            Some("capabilities|elicit-form:Delegated question"),
+            vec![],
+        ),
+    )
+    .await
+    .unwrap();
+
+    let chat = poll_chat(&ts, "acp-cap-agent", Duration::from_secs(10), |blocks| {
+        blocks
+            .iter()
+            .any(|b| b["kind"] == "agent_message" && b["payload"]["text"] == "null")
+            && blocks.iter().any(|b| {
+                b["kind"] == "agent_message" && b["payload"]["text"] == "elicit answered: decline"
+            })
+    })
+    .await;
+    let blocks = chat["blocks"].as_array().unwrap();
+    let declined = elicitation_block(&chat, "Delegated question");
+    assert_eq!(declined["payload"]["outcome"]["action"], "decline");
+    assert_eq!(declined["payload"]["outcome"]["automatic"], true);
+    assert_eq!(declined["payload"]["outcome"]["reason"], "policy_declined");
+    assert!(
+        blocks
+            .iter()
+            .any(|b| b["kind"] == "agent_message" && b["payload"]["text"] == "null"),
+        "the delegated session advertised no elicitation capability: {chat}"
+    );
+    assert_eq!(
+        tag_value(&ts, "acp-cap-agent", "question").await,
+        None,
+        "a policy-declined question never raises the tag"
+    );
+}
+
+/// An overdue queued session update does not steer or interrupt the turn
+/// while an elicitation is open; an explicit Stop & send still does.
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_elicitation_holds_automatic_input_delivery() {
+    let ts = TestServer::start().await;
+    start_new(&ts, "acp-elicit-hold-queue", None, None).await;
+    ts.client
+        .post(
+            "/api/sessions/prompt/create",
+            json!({
+                "text": "elicit-hold:Held question|wait:30000",
+                "session": "acp-elicit-hold-queue",
+            }),
+        )
+        .await
+        .unwrap();
+    poll_chat(
+        &ts,
+        "acp-elicit-hold-queue",
+        Duration::from_secs(10),
+        |blocks| {
+            blocks
+                .iter()
+                .any(|b| b["kind"] == "elicitation_request" && b["payload"]["outcome"].is_null())
+        },
+    )
+    .await;
+
+    // Queue an overdue update: the 60-second interrupt deadline already
+    // passed, but the open question holds it.
+    sqlx::query(
+        "INSERT INTO conversation_inbox
+         (delivery_key, branch_id, preferred_session_id, payload, author, resources, interrupt_at)
+         VALUES ('prompt:acp-elicit-hold-queue:1', ?, 'acp-elicit-hold-queue',
+                 'the overdue update', 'manual', '[]',
+                 strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-90 seconds'))",
+    )
+    .bind(
+        session_mod::get(&ts.state.db, "acp-elicit-hold-queue")
+            .await
+            .unwrap()
+            .unwrap()
+            .branch_id,
+    )
+    .execute(&ts.state.db)
+    .await
+    .unwrap();
+
+    // The task's inbox tick polls every second with automatic delivery; the
+    // overdue update must stay queued behind the open question.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let chat = poll_chat(
+        &ts,
+        "acp-elicit-hold-queue",
+        Duration::from_secs(5),
+        |blocks| {
+            blocks
+                .iter()
+                .any(|b| b["kind"] == "elicitation_request" && b["payload"]["outcome"].is_null())
+        },
+    )
+    .await;
+    assert_eq!(
+        chat["live_turn"], 0,
+        "the turn is still the question's turn"
+    );
+    assert!(
+        chat["pending_inputs"]
+            .as_array()
+            .is_some_and(|pending| !pending.is_empty()),
+        "the overdue update stays queued while the question is open: {chat}"
+    );
+
+    // An explicit Stop & send is a user action: it cancels the turn (and the
+    // question with it) and delivers the message.
+    ts.client
+        .post(
+            "/api/sessions/prompt/create",
+            json!({
+                "text": "stop and send",
+                "send_now": true,
+                "session": "acp-elicit-hold-queue",
+            }),
+        )
+        .await
+        .unwrap();
+    poll_chat(
+        &ts,
+        "acp-elicit-hold-queue",
+        Duration::from_secs(10),
+        |blocks| {
+            blocks.iter().any(|b| {
+                b["kind"] == "elicitation_request"
+                    && b["payload"]["outcome"]["action"] == "cancel"
+                    && b["payload"]["outcome"]["reason"] == "turn_cancelled"
+            }) && blocks
+                .iter()
+                .any(|b| b["kind"] == "user_message" && b["payload"]["text"] == "stop and send")
+        },
+    )
+    .await;
+    poll_question_tag(&ts, "acp-elicit-hold-queue", Duration::from_secs(5), None).await;
+}
