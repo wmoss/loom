@@ -21,6 +21,11 @@ use weaver_core::BoxFut;
 /// Machine-owned signal raised when Loom loses an ACP runtime unexpectedly.
 pub const ACP_RUNTIME_TAG: &str = "runtime";
 
+/// Machine-owned signal raised while an ACP agent question (`elicitation/create`)
+/// is waiting on the operator. Loud by value: `question: attention` surfaces the
+/// session in the Attention view the same way any other attention-level tag does.
+pub const ACP_QUESTION_TAG: &str = "question";
+
 /// The tag mutations a work-cycle hook implies: `(key, value)` where an empty
 /// value clears the tag (absence is the calm/default state). `working` returns
 /// the agent to calm (clearing both axes it might carry); the quiet signals stamp
@@ -367,5 +372,132 @@ pub async fn clear_acp_failure(db: &Db, bus: &EventBus, branch_id: &str) {
     .await
     {
         tracing::warn!(branch = %branch_id, %error, "could not record cleared ACP failure signal");
+    }
+}
+
+/// Stamp the loud `question: attention` tag while an ACP elicitation is open,
+/// carrying the first line of the agent's question as the note so the fleet
+/// list gives the operator immediate context before clicking in. The tag is
+/// machine bookkeeping for a mid-turn wait: it clears when the question
+/// settles (or its chip is dismissed), never by activity staleness — the
+/// frontend exempts the loom-owned question tag from `tagStale`, since the
+/// adapter may keep emitting frames while the operator reads.
+pub async fn raise_acp_question(db: &Db, bus: &EventBus, branch_id: &str, note: &str) {
+    if let Err(error) = tags::set(db, branch_id, ACP_QUESTION_TAG, "attention", note, "loom").await
+    {
+        tracing::warn!(branch = %branch_id, %error, "could not persist ACP question signal");
+        return;
+    }
+    if let Err(error) = events::record_tag(
+        db,
+        bus,
+        branch_id,
+        ACP_QUESTION_TAG,
+        "attention",
+        note,
+        "loom",
+    )
+    .await
+    {
+        tracing::warn!(branch = %branch_id, %error, "could not record ACP question signal event");
+    }
+}
+
+/// Clear the `question` tag after the last open elicitation settles. Only
+/// loom's own stamp is removed, so a manually-set or watch-owned `question`
+/// tag survives, and an already-cleared tag is a no-op.
+pub async fn clear_acp_question(db: &Db, bus: &EventBus, branch_id: &str) {
+    let question = match tags::get(db, branch_id, ACP_QUESTION_TAG).await {
+        Ok(Some(question)) if question.set_by == "loom" => question,
+        Ok(_) => return,
+        Err(error) => {
+            tracing::warn!(branch = %branch_id, %error, "ACP question signal lookup failed");
+            return;
+        }
+    };
+    if let Err(error) = tags::clear(db, branch_id, ACP_QUESTION_TAG).await {
+        tracing::warn!(branch = %branch_id, %error, "could not clear ACP question signal");
+        return;
+    }
+    if let Err(error) = events::record_tag(
+        db,
+        bus,
+        branch_id,
+        ACP_QUESTION_TAG,
+        "",
+        &question.note,
+        "loom",
+    )
+    .await
+    {
+        tracing::warn!(branch = %branch_id, %error, "could not record cleared ACP question signal");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn seeded_branch(db: &Db) -> String {
+        let branch = weaver_core::branch::upsert(db, "/repo", "weaver/question-tag", "main")
+            .await
+            .unwrap();
+        branch.id
+    }
+
+    #[tokio::test]
+    async fn the_question_tag_raises_and_clears_only_looms_own_stamp() {
+        let db = crate::db::connect_in_memory().await.unwrap();
+        let bus = EventBus::new();
+        let branch = seeded_branch(&db).await;
+
+        raise_acp_question(&db, &bus, &branch, "which approach should I take?").await;
+        let tag = tags::get(&db, &branch, ACP_QUESTION_TAG)
+            .await
+            .unwrap()
+            .expect("the question tag is stamped");
+        assert_eq!(tag.value, "attention");
+        assert_eq!(tag.set_by, "loom");
+        assert_eq!(tag.note, "which approach should I take?");
+
+        // A second raise rewrites the note (a remaining question after one
+        // settles) without duplicating the row.
+        raise_acp_question(&db, &bus, &branch, "and this one?").await;
+        let tag = tags::get(&db, &branch, ACP_QUESTION_TAG)
+            .await
+            .unwrap()
+            .expect("the raise rewrites the row");
+        assert_eq!(tag.note, "and this one?");
+
+        clear_acp_question(&db, &bus, &branch).await;
+        assert!(tags::get(&db, &branch, ACP_QUESTION_TAG)
+            .await
+            .unwrap()
+            .is_none());
+        // Clearing again (all settlement paths run idempotently) is a no-op.
+        clear_acp_question(&db, &bus, &branch).await;
+    }
+
+    #[tokio::test]
+    async fn a_foreign_question_tag_is_never_cleared_by_loom() {
+        let db = crate::db::connect_in_memory().await.unwrap();
+        let bus = EventBus::new();
+        let branch = seeded_branch(&db).await;
+        tags::set(
+            &db,
+            &branch,
+            ACP_QUESTION_TAG,
+            "attention",
+            "manual note",
+            "wmoss",
+        )
+        .await
+        .unwrap();
+        clear_acp_question(&db, &bus, &branch).await;
+        let tag = tags::get(&db, &branch, ACP_QUESTION_TAG)
+            .await
+            .unwrap()
+            .expect("the operator's own tag survives");
+        assert_eq!(tag.set_by, "wmoss");
     }
 }

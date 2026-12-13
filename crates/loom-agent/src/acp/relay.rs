@@ -477,6 +477,22 @@ mod tests {
         }
     }
 
+    /// A request or notification line the crate dispatches — including the
+    /// protocol-level `$/cancel_request` notification, which must ride the
+    /// ordinary pipeline so the handler pops its seq exactly like any other
+    /// frame — passes through untouched.
+    #[test]
+    fn dispatchable_requests_and_notifications_pass_through_untouched() {
+        let incoming = incoming_with_live(&[]);
+        for line in [
+            r#"{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":42}}"#,
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{}}"#,
+            r#"{"jsonrpc":"2.0","method":"elicitation/create","id":7,"params":{}}"#,
+        ] {
+            assert_eq!(incoming.rewrite_if_unroutable(line), None, "{line}");
+        }
+    }
+
     /// The transient flows spawn a real relay supervisor, so isolate its
     /// sockets in a throwaway home — same dance as the integration suites.
     /// A lib test runs from `target/debug/deps`, so the sibling-`tapestry`

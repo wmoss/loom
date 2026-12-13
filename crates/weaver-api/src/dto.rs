@@ -1577,6 +1577,19 @@ pub enum IssueAction {
     Delete,
 }
 
+/// The operator's disposition toward an agent question (`elicitation/create`):
+/// submit the form, decline the question, or dismiss it.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ElicitationAction {
+    #[default]
+    Accept,
+    Decline,
+    Cancel,
+}
+
 /// One ID or precondition reported in an atomic action error's `details`.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct IssueActionProblem {

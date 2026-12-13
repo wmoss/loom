@@ -1807,6 +1807,66 @@ test.describe('acp conversation', () => {
     await expect(card).toHaveCount(1);
   });
 
+  test('an agent question renders a form card, answers, and settles to a receipt', async ({
+    page,
+    weaver,
+  }) => {
+    const session = await openAcp(page, weaver, {
+      goal: 'elicit-form:Which approach should I take?|say:Continued after the answer',
+      mode: 'default',
+    });
+    const card = page.getByTestId('acp-elicitation');
+    await expect(card).toBeVisible({ timeout: 15_000 });
+    await expect(card).toContainText('Which approach should I take?');
+
+    // The open question is loud: the header carries the question chip and the
+    // live status waits on the operator instead of reporting progress.
+    await expect(page.getByTestId('signal-chip').filter({ hasText: 'question' })).toBeVisible({
+      timeout: 15_000,
+    });
+    await expect(page.getByTestId('acp-working')).toHaveText(/Waiting for your answer/);
+
+    // A fresh card shows no premature validation errors: local feedback
+    // waits for the first submit attempt, so the required radio group is
+    // marked with an asterisk, not a red alert.
+    await expect(card.locator('.acp-elicitation-field-error')).toHaveCount(0);
+
+    // The approach field is a short single-select (radio group); notes a text
+    // input. Fill the form.
+    const approach = card.getByTestId('acp-elicitation-field-approach');
+    await expect(approach).toBeVisible();
+    await approach.getByText('Extend the existing control').click();
+    await card.getByTestId('acp-elicitation-field-notes').fill('keep the reviewed control');
+
+    // Typing a navigation shortcut inside the form must not leave the page.
+    await card.getByTestId('acp-elicitation-field-notes').press('b');
+    await expect(page).toHaveURL(new RegExp(`/s/${session.id}`));
+    await card.getByTestId('acp-elicitation-field-notes').press('Backspace');
+
+    await card.getByTestId('acp-elicitation-submit').click();
+
+    // The card collapses to a receipt naming the chosen option, and the
+    // agent's continuation proves the answer round-tripped to the adapter.
+    await expect(card.getByTestId('acp-elicitation-receipt')).toBeVisible({
+      timeout: 15_000,
+    });
+    await expect(card).toContainText('Approach: Extend the existing control');
+    await expect(page.getByTestId('acp-conversation')).toContainText(
+      'Continued after the answer',
+      { timeout: 15_000 },
+    );
+    await expect(
+      page.getByTestId('signal-chip').filter({ hasText: 'question' }),
+    ).toHaveCount(0, { timeout: 15_000 });
+
+    // The settled journal survives a reload.
+    await page.reload();
+    await expect(page.getByTestId('acp-elicitation-receipt')).toBeVisible();
+    await expect(page.getByTestId('acp-conversation')).toContainText(
+      'Continued after the answer',
+    );
+  });
+
   test('the context rail is hidden by default and restores focus when dismissed', async ({
     page,
     weaver,

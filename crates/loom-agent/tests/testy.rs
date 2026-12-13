@@ -143,3 +143,247 @@ async fn a_cancelled_permission_round_trips_the_schema_shaped_payload() {
         "the prompt must get past the cancelled permission exchange: {error:#}"
     );
 }
+
+/// The journal blocks of one session, newest page first, as plain values.
+async fn journal_blocks(
+    db: &loom_agent::db::Db,
+    session: &str,
+) -> Vec<loom_agent::chat::ChatBlockView> {
+    let (blocks, _) = loom_agent::chat::list_page(db, session, None, 200)
+        .await
+        .unwrap();
+    blocks
+}
+
+/// Poll the journal until `pred` accepts it (bounded), returning the blocks.
+async fn poll_journal(
+    db: &loom_agent::db::Db,
+    session: &str,
+    timeout: Duration,
+    pred: impl Fn(&[loom_agent::chat::ChatBlockView]) -> bool,
+) -> Vec<loom_agent::chat::ChatBlockView> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let blocks = journal_blocks(db, session).await;
+        if pred(&blocks) {
+            return blocks;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the journal never satisfied the predicate; last: {blocks:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A live session task against the reference agent: the callbacks scenario
+/// exercises the full agent→client request surface end to end — a permission
+/// request answered over the handle, then three form elicitations (accept,
+/// decline, cancel) whose responses the reference agent strict-deserializes
+/// as `CreateElicitationResponse`. A client that advertised the capability
+/// but answered with a malformed payload would die at the first exchange.
+/// The scenario then refuses at its URL stage (loom advertises form only),
+/// ending the goal turn with the error stop reason.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_live_session_round_trips_form_elicitations_with_the_reference_agent() {
+    let _home = isolated_home();
+    let db = loom_agent::db::connect_in_memory().await.unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let branch = weaver_core::branch::upsert(
+        &db,
+        &cwd.path().to_string_lossy(),
+        "weaver/testy-live",
+        "main",
+    )
+    .await
+    .unwrap();
+    loom_agent::session::insert(
+        &db,
+        &loom_agent::session::NewSession {
+            id: "testy-live".to_string(),
+            branch_id: branch.id,
+            work_dir: cwd.path().to_string_lossy().into_owned(),
+            term_session: "weaver-testy-live".to_string(),
+            agent_kind: String::new(),
+            model: String::new(),
+            effort: String::new(),
+            status: "running".to_string(),
+            github_repo: None,
+            parent_branch_id: None,
+            managed_by: None,
+            created_by: None,
+            protocol: "acp".to_string(),
+            origin: "user".to_string(),
+            class: "interactive".to_string(),
+            tracking_issue_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    let state = loom_agent::acp::AcpCtx {
+        ctx: loom_agent::Ctx {
+            db: db.clone(),
+            bus: weaver_core::events::EventBus::new(),
+            addr: "127.0.0.1:0".to_string(),
+        },
+        acp: loom_agent::acp::AcpRegistry::new(),
+    };
+    let mut launch = testy_launch(cwd.path().to_path_buf());
+    launch.goal = Some("callbacks".to_string());
+    loom_agent::acp::start(&state, "testy-live", launch)
+        .await
+        .expect("the live reference-agent session starts");
+
+    // Stage 1: the scenario's permission request stays open until answered.
+    let blocks = poll_journal(&db, "testy-live", Duration::from_secs(30), |blocks| {
+        blocks
+            .iter()
+            .any(|b| b.kind == "permission_request" && b.payload["outcome"].is_null())
+    })
+    .await;
+    let permission_id = blocks
+        .iter()
+        .find(|b| b.kind == "permission_request")
+        .unwrap()
+        .payload["request_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    state
+        .acp
+        .get("testy-live")
+        .expect("the live session task is registered")
+        .answer_permission(
+            permission_id,
+            "allow_once".to_string(),
+            "conformance".to_string(),
+        )
+        .await
+        .unwrap();
+
+    // Stage 2: the first form elicitation (the reference agent's full
+    // field-shape matrix) — accept with schema-valid content.
+    let blocks = poll_journal(&db, "testy-live", Duration::from_secs(30), |blocks| {
+        blocks
+            .iter()
+            .any(|b| b.kind == "elicitation_request" && b.payload["outcome"].is_null())
+    })
+    .await;
+    let first_id = blocks
+        .iter()
+        .find(|b| b.kind == "elicitation_request")
+        .unwrap()
+        .payload["request_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        blocks
+            .iter()
+            .find(|b| b.kind == "elicitation_request")
+            .unwrap()
+            .payload["message"],
+        "Accept the Testy session-scoped form elicitation"
+    );
+    let handle = state.acp.get("testy-live").unwrap();
+    handle
+        .answer_elicitation(
+            first_id,
+            "accept",
+            Some(serde_json::json!({
+                "name": "Testy",
+                "confidence": 0.5,
+                "age": 30,
+                "confirmed": true,
+                "tags": ["rust", "acp"],
+            })),
+            "conformance".to_string(),
+        )
+        .await
+        .unwrap();
+
+    // Stage 3: the decline-elicitation — decline it.
+    let blocks = poll_journal(&db, "testy-live", Duration::from_secs(30), |blocks| {
+        blocks
+            .iter()
+            .filter(|b| b.kind == "elicitation_request")
+            .count()
+            >= 2
+            && blocks.iter().any(|b| {
+                b.kind == "elicitation_request"
+                    && b.payload["message"] == "Decline the Testy session-scoped form elicitation"
+            })
+    })
+    .await;
+    let decline_id = blocks
+        .iter()
+        .find(|b| {
+            b.kind == "elicitation_request"
+                && b.payload["message"] == "Decline the Testy session-scoped form elicitation"
+        })
+        .unwrap()
+        .payload["request_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    handle
+        .answer_elicitation(decline_id, "decline", None, "conformance".to_string())
+        .await
+        .unwrap();
+
+    // Stage 4: the request-scoped cancel-elicitation — dismiss it. This one
+    // carries no sessionId, exercising the request-scope shape.
+    let blocks = poll_journal(&db, "testy-live", Duration::from_secs(30), |blocks| {
+        blocks.iter().any(|b| {
+            b.kind == "elicitation_request"
+                && b.payload["message"] == "Cancel the Testy request-scoped form elicitation"
+        })
+    })
+    .await;
+    let cancel_id = blocks
+        .iter()
+        .find(|b| {
+            b.kind == "elicitation_request"
+                && b.payload["message"] == "Cancel the Testy request-scoped form elicitation"
+        })
+        .unwrap()
+        .payload["request_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    handle
+        .answer_elicitation(cancel_id, "cancel", None, "conformance".to_string())
+        .await
+        .unwrap();
+
+    // Stage 5: the scenario refuses at its URL stage (form-only client), so
+    // the goal turn ends with the error stop reason and every exchange it
+    // completed stays resolved in the journal.
+    let blocks = poll_journal(&db, "testy-live", Duration::from_secs(30), |blocks| {
+        blocks.iter().any(|b| b.kind == "turn_end")
+    })
+    .await;
+    let elicitations: Vec<_> = blocks
+        .iter()
+        .filter(|b| b.kind == "elicitation_request")
+        .collect();
+    assert_eq!(elicitations.len(), 3, "three form elicitations journaled");
+    assert_eq!(elicitations[0].payload["outcome"]["action"], "accept");
+    assert_eq!(
+        elicitations[0].payload["outcome"]["content"]["name"],
+        "Testy"
+    );
+    assert_eq!(elicitations[1].payload["outcome"]["action"], "decline");
+    assert_eq!(elicitations[2].payload["outcome"]["action"], "cancel");
+    let stop_reasons: Vec<_> = blocks
+        .iter()
+        .filter(|b| b.kind == "turn_end")
+        .map(|b| b.payload["stop_reason"].clone())
+        .collect();
+    assert_eq!(
+        stop_reasons,
+        vec!["error"],
+        "the scenario ends at the URL refusal"
+    );
+}

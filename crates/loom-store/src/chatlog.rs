@@ -431,6 +431,7 @@ static CONVERSATION_MESSAGE_KINDS: LazyLock<String> = LazyLock::new(|| {
         kind::TOOL_CALL,
         kind::PLAN,
         kind::PERMISSION_REQUEST,
+        kind::ELICITATION_REQUEST,
         kind::MODE_CHANGE,
         kind::USAGE,
         kind::HANDOFF,
@@ -628,6 +629,44 @@ pub(crate) fn context_note(kind: &str, p: &Value) -> String {
                 .and_then(Value::as_str)
                 .unwrap_or("pending");
             format!("permission: {title} ({outcome})")
+        }
+        kind::ELICITATION_REQUEST => {
+            let message = p
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let action = p
+                .get("outcome")
+                .filter(|o| !o.is_null())
+                .and_then(|o| o.get("action"))
+                .and_then(Value::as_str);
+            let mut note = match action {
+                Some("accept") => {
+                    let pairs: Vec<String> = p
+                        .get("outcome")
+                        .and_then(|o| o.get("content"))
+                        .and_then(Value::as_object)
+                        .into_iter()
+                        .flatten()
+                        .map(|(key, value)| match value {
+                            Value::String(text) => format!("{key}: {text}"),
+                            other => format!("{key}: {other}"),
+                        })
+                        .collect();
+                    format!(
+                        "question: {message}\nanswered (accept): {}",
+                        pairs.join("; ")
+                    )
+                }
+                Some("decline") => format!("question: {message}\nanswered (decline)"),
+                Some("cancel") => format!("question: {message}\ncancelled"),
+                _ => format!("question: {message} (pending)"),
+            };
+            if note.chars().count() > 400 {
+                note = note.chars().take(400).collect::<String>() + "\n[truncated]";
+            }
+            note
         }
         kind::MODE_CHANGE => {
             let mode = p.get("mode_id").and_then(Value::as_str).unwrap_or("");

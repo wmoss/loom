@@ -23,12 +23,12 @@ use crate::session::{self as session_mod, Session, SessionArchiveFilter};
 use crate::{agent, backend, db, events, git, github, repo};
 use weaver_api::operations::sessions as ops;
 use weaver_api::{
-    AcpMetadataView, BranchView, ChatCursorView, HistoryPageView, ResolvedLaunchView,
-    ResumptionCueView, SendReq, SessionArchiveResult, SessionChatView, SessionCreatorFilter,
-    SessionFilesView, SessionIdeInfoView, SessionInterruptResult, SessionModeResult,
-    SessionPreviewResult, SessionSearchAttention, SessionSearchStatus, SessionSendResult,
-    SessionSummaryView, SessionSuspendResult, SessionUrlView, SessionUserInstructionsView,
-    SessionView,
+    AcpMetadataView, BranchView, ChatCursorView, ElicitationAction, HistoryPageView,
+    ResolvedLaunchView, ResumptionCueView, SendReq, SessionArchiveResult, SessionChatView,
+    SessionCreatorFilter, SessionFilesView, SessionIdeInfoView, SessionInterruptResult,
+    SessionModeResult, SessionPreviewResult, SessionSearchAttention, SessionSearchStatus,
+    SessionSendResult, SessionSummaryView, SessionSuspendResult, SessionUrlView,
+    SessionUserInstructionsView, SessionView,
 };
 use weaver_core::branch as branch_mod;
 use weaver_core::branch::{Branch, TitleProvenance, TitleUpdate};
@@ -1357,6 +1357,7 @@ pub(super) fn bound_operations() -> Vec<Bound> {
         register::<ops::resumption_cue::ensure::Op, _, _>(op_resumption_cue_ensure),
         register::<ops::user_instructions::Op, _, _>(op_user_instructions),
         register::<ops::permissions::answer::Op, _, _>(op_permissions_answer),
+        register::<ops::elicitations::answer::Op, _, _>(op_elicitations_answer),
         register::<ops::title::regenerate::Op, _, _>(op_title_regenerate),
         register::<ops::title::generation::set::Op, _, _>(op_title_generation_set),
     ];
@@ -2915,6 +2916,77 @@ async fn op_permissions_answer(
         crate::acp::PermAnswer::NotFound => Err(AppError::not_found("permission request")),
         crate::acp::PermAnswer::AlreadyResolved => {
             Err(AppError::conflict("permission request already resolved"))
+        }
+    }
+}
+
+/// The wire spelling of an `ElicitationAction`.
+fn elicitation_action(action: ElicitationAction) -> &'static str {
+    match action {
+        ElicitationAction::Accept => "accept",
+        ElicitationAction::Decline => "decline",
+        ElicitationAction::Cancel => "cancel",
+    }
+}
+
+async fn op_elicitations_answer(
+    context: OperationContext,
+    input: ops::elicitations::answer::Input,
+) -> ApiResult<ops::elicitations::answer::AnswerElicitationResult> {
+    let st = &context.state;
+    let (session, branch) = require_session(&st.db, &input.session).await?;
+    require_acp(&session)?;
+    let handle = require_acp_task(st, &session)?;
+    // The author is the caller's word for themselves when they gave one,
+    // else the authenticated user — `manual` only when the framework could
+    // not name either.
+    let by = input
+        .by
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| context.principal.username.clone());
+    let action = elicitation_action(input.action);
+    match handle
+        .answer_elicitation(
+            input.request_id.clone(),
+            action,
+            input.content.clone(),
+            by.clone(),
+        )
+        .await
+        .map_err(|e| AppError::conflict(e.to_string()))?
+    {
+        crate::acp::ElicitationAnswer::Ok(resolved) => {
+            // The submitted form values stay in the journal block; the audit
+            // event records only who answered what and how.
+            events::record(
+                &st.db,
+                &st.bus,
+                &branch.id,
+                "elicitation",
+                json!({
+                    "by": by,
+                    "request_id": input.request_id,
+                    "mode": "form",
+                    "action": resolved,
+                }),
+            )
+            .await
+            .ok();
+            Ok(ops::elicitations::answer::AnswerElicitationResult {
+                resolved: true,
+                action: input.action,
+            })
+        }
+        crate::acp::ElicitationAnswer::Invalid(details) => Err(AppError::bad_request(
+            "the submitted answer does not satisfy the question",
+        )
+        .with_details(json!({ "fields": details }))),
+        crate::acp::ElicitationAnswer::NotFound => Err(AppError::not_found("elicitation")),
+        crate::acp::ElicitationAnswer::AlreadyResolved => {
+            Err(AppError::conflict("elicitation already resolved"))
         }
     }
 }

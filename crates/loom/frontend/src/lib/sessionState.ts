@@ -16,6 +16,9 @@ const SEVERITY: Record<string, number> = { attention: 1, blocked: 2 };
 // loud status. Mirrors weaver-core's `IDLE_KEY`.
 export const IDLE_KEY = 'idle';
 export const ACP_RUNTIME_KEY = 'runtime';
+/** Loom's loud mid-turn signal while an agent question is open. Mirrors
+ * loom-store's `ACP_QUESTION_TAG`. */
+export const ACP_QUESTION_KEY = 'question';
 export const AUTO_ARCHIVE_KEY = 'auto-archive';
 export const AUTO_ARCHIVE_DISABLED_VALUE = 'disabled';
 
@@ -69,6 +72,11 @@ export function messageOf(s: SessionSummary): string {
 // never stale.
 export function tagStale(tag: Tag | undefined, lastActivityAt: string): boolean {
   if (!tag || !tag.set_at || !lastActivityAt) return false;
+  // A loom-owned open question is machine bookkeeping for a mid-turn wait, not
+  // an assessment the session can move on from: the adapter may keep emitting
+  // frames while the operator reads, so advancing activity never fades it. It
+  // clears when the question settles (or its chip's ×), like the idle mark.
+  if (tag.key === ACP_QUESTION_KEY && tag.set_by === 'loom') return false;
   return lastActivityAt > tag.set_at;
 }
 

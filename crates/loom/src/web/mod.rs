@@ -770,6 +770,7 @@ const BROWSER_API_PATHS: &[&str] = &[
     "/api/sessions/interrupt",
     "/api/sessions/recover",
     "/api/sessions/permissions/answer",
+    "/api/sessions/elicitations/answer",
 ];
 
 fn browser_origin_allowed(configured: &str, origin: &HeaderValue) -> bool {

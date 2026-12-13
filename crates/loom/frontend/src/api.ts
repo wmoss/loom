@@ -846,6 +846,25 @@ export const answerPermission = (id: string, requestId: string, optionId: string
     session: id,
   });
 
+/** Answer a pending agent question (`elicitation/create`): accept with
+ *  schema-validated form content, decline, or cancel (dismiss). 400 carries
+ *  per-field validation details; 404 for an unknown id; 409 when already
+ *  resolved. `sessions.elicitations.answer`. */
+export const answerElicitation = (
+  id: string,
+  requestId: string,
+  action: 'accept' | 'decline' | 'cancel',
+  content?: Record<string, unknown>,
+  by?: string,
+) =>
+  invokeOperation('sessions.elicitations.answer', {
+    request_id: requestId,
+    action,
+    content: content ?? null,
+    by,
+    session: id,
+  });
+
 /** Change an ACP session's mode (`session/set_mode`). */
 export const setSessionMode = (id: string, modeId: string, by?: string) =>
   invokeOperation('sessions.mode', { mode_id: modeId, by, session: id });

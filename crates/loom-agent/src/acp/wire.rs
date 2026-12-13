@@ -14,6 +14,7 @@
 //! keeping loom resilient to adapter additions.
 
 use serde::Deserialize;
+use serde_json::json;
 use serde_json::Value;
 
 /// Method names (verbatim from the ACP schema).
@@ -28,6 +29,8 @@ pub mod method {
     pub const SESSION_SET_CONFIG_OPTION: &str = "session/set_config_option";
     pub const SESSION_UPDATE: &str = "session/update";
     pub const SESSION_REQUEST_PERMISSION: &str = "session/request_permission";
+    pub const ELICITATION_CREATE: &str = "elicitation/create";
+    pub const CANCEL_REQUEST: &str = "$/cancel_request";
 }
 
 // ---------------------------------------------------------------------------
@@ -266,6 +269,53 @@ pub struct RequestPermissionParams {
     pub options: Vec<PermissionOption>,
 }
 
+// ---------------------------------------------------------------------------
+// elicitation/create request + $/cancel_request notification
+// ---------------------------------------------------------------------------
+
+/// The `elicitation/create` request params. ACP requires exactly one scope:
+/// `session_id` for an in-session question, or `request_id` for one tied to an
+/// in-flight agent→client request (optionally with a `tool_call_id`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateElicitationParams {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    /// The request-scoped alternative to `session_id`; modeled so a
+    /// request-scoped question deserializes, though loom journals both by
+    /// the elicitation's own id.
+    #[serde(default)]
+    pub request_id: Option<Value>,
+    #[serde(default)]
+    pub tool_call_id: Option<String>,
+    /// `"form"` (a `requestedSchema` the client renders) or `"url"`; loom
+    /// supports form mode only in v1 and rejects any other mode cleanly.
+    pub mode: String,
+    /// The human-readable prompt text, rendered as plain text.
+    pub message: String,
+    /// Required for `mode == "form"`: the ACP JSON-schema subset describing
+    /// the answer's fields.
+    #[serde(default)]
+    pub requested_schema: Option<Value>,
+}
+
+impl CreateElicitationParams {
+    /// Whether the question is scoped to the session — it dies with the
+    /// turn when cancelled — rather than to one in-flight request, which
+    /// may outlive the turn.
+    pub fn session_scoped(&self) -> bool {
+        self.session_id.is_some()
+    }
+}
+
+/// The `$/cancel_request` notification params: the agent asks the client to
+/// dismiss a pending agent→client request by its JSON-RPC id.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CancelRequestParams {
+    pub request_id: Value,
+}
+
 /// One permission option offered to the client.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -394,11 +444,33 @@ pub enum SteeringResult {
 /// The ACP protocol version loom speaks (serialized as a bare integer).
 pub const PROTOCOL_VERSION: u16 = 1;
 
+/// The per-session client capabilities loom advertises at `initialize`. Probe
+/// and transient flows use [`ClientCapabilities::default`], which advertises
+/// nothing beyond the harness `_meta`, so no adapter ever sees elicitation
+/// support where no UI can answer it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ClientCapabilities {
+    /// Advertise `clientCapabilities.elicitation.form` — only for interactive,
+    /// non-restricted, Loom-launched (`origin == "user"`) sessions.
+    pub elicitation_form: bool,
+}
+
 /// `initialize` params.
 pub fn initialize_params(harness: &str) -> Value {
-    serde_json::json!({
+    initialize_params_with(harness, ClientCapabilities::default())
+}
+
+/// `initialize` params with explicit client capabilities. The harness `_meta`
+/// (e.g. Cursor's `parameterizedModelPicker`) is preserved intact: elicitation
+/// merges into the same `clientCapabilities` object the probe derives.
+pub fn initialize_params_with(harness: &str, caps: ClientCapabilities) -> Value {
+    let mut capabilities = super::probe::client_capabilities(harness);
+    if caps.elicitation_form {
+        capabilities["elicitation"] = json!({ "form": {} });
+    }
+    json!({
         "protocolVersion": PROTOCOL_VERSION,
-        "clientCapabilities": super::probe::client_capabilities(harness),
+        "clientCapabilities": capabilities,
     })
 }
 
@@ -474,6 +546,29 @@ pub fn permission_selected(option_id: &str) -> Value {
 /// A `session/request_permission` response reporting the turn was cancelled.
 pub fn permission_cancelled() -> Value {
     serde_json::json!({ "outcome": { "outcome": "cancelled" } })
+}
+
+/// An `elicitation/create` response submitting schema-validated form content.
+/// `content` is omitted entirely when `None` (an accept of an empty form) so
+/// the payload stays forward-compatible with the crate's
+/// `CreateElicitationResponse` shape.
+pub fn elicitation_accept(content: Option<Value>) -> Value {
+    match content {
+        Some(content) => json!({ "action": "accept", "content": content }),
+        None => json!({ "action": "accept" }),
+    }
+}
+
+/// An `elicitation/create` response declining the question.
+pub fn elicitation_decline() -> Value {
+    json!({ "action": "decline" })
+}
+
+/// An `elicitation/create` response cancelling the question — the client's own
+/// dismissal (turn cancelled, runtime stopped) and the reply `$/cancel_request`
+/// asks for.
+pub fn elicitation_cancel() -> Value {
+    json!({ "action": "cancel" })
 }
 
 #[cfg(test)]
@@ -797,12 +892,17 @@ mod tests {
         let v = initialize_params("claude");
         assert_eq!(v["protocolVersion"], 1);
         assert!(v["clientCapabilities"].get("_meta").is_none());
+        assert!(
+            v["clientCapabilities"].get("elicitation").is_none(),
+            "the default capabilities never advertise elicitation"
+        );
 
         let cursor = initialize_params("cursor-agent");
         assert_eq!(
             cursor["clientCapabilities"]["_meta"]["parameterizedModelPicker"],
             true
         );
+        assert!(cursor["clientCapabilities"].get("elicitation").is_none());
 
         let resource = json!({
             "type": "resource_link",
@@ -816,5 +916,114 @@ mod tests {
         let selected = permission_selected("allow-once");
         assert_eq!(selected["outcome"]["outcome"], "selected");
         assert_eq!(selected["outcome"]["optionId"], "allow-once");
+    }
+
+    #[test]
+    fn elicitation_capability_merges_without_clobbering_harness_meta() {
+        let v = initialize_params_with(
+            "cursor-agent",
+            ClientCapabilities {
+                elicitation_form: true,
+            },
+        );
+        assert_eq!(
+            v["clientCapabilities"]["elicitation"],
+            json!({ "form": {} })
+        );
+        assert_eq!(
+            v["clientCapabilities"]["_meta"]["parameterizedModelPicker"], true,
+            "the harness _meta survives the elicitation merge"
+        );
+
+        let claude = initialize_params_with(
+            "claude",
+            ClientCapabilities {
+                elicitation_form: true,
+            },
+        );
+        assert_eq!(
+            claude["clientCapabilities"]["elicitation"],
+            json!({ "form": {} })
+        );
+        assert!(claude["clientCapabilities"].get("_meta").is_none());
+
+        let off = initialize_params_with(
+            "cursor-agent",
+            ClientCapabilities {
+                elicitation_form: false,
+            },
+        );
+        assert!(off["clientCapabilities"].get("elicitation").is_none());
+    }
+
+    #[test]
+    fn deserializes_elicitation_and_cancel_request_params() {
+        // The session-scoped form shape acp-testy's callbacks scenario emits.
+        let form: CreateElicitationParams = serde_json::from_value(json!({
+            "sessionId": "sess-1",
+            "toolCallId": "call_7",
+            "mode": "form",
+            "message": "Which approach?",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "approach": { "type": "string" },
+                    "notes": { "type": "string" }
+                },
+                "required": ["approach"]
+            }
+        }))
+        .unwrap();
+        assert_eq!(form.session_id.as_deref(), Some("sess-1"));
+        assert_eq!(form.tool_call_id.as_deref(), Some("call_7"));
+        assert!(form.request_id.is_none());
+        assert!(form.session_scoped());
+        assert!(form.requested_schema.is_some());
+        assert_eq!(form.mode, "form");
+
+        // The request-scoped shape: no sessionId, a requestId instead.
+        let request_scoped: CreateElicitationParams = serde_json::from_value(json!({
+            "requestId": "testy-request-form-cancel",
+            "mode": "form",
+            "message": "Cancel the request-scoped form elicitation",
+            "requestedSchema": {
+                "type": "object",
+                "properties": { "confirmed": { "type": "boolean" } },
+                "required": ["confirmed"]
+            }
+        }))
+        .unwrap();
+        assert!(!request_scoped.session_scoped());
+        assert!(request_scoped.session_id.is_none());
+        assert_eq!(
+            form.requested_schema.as_ref().unwrap()["required"][0],
+            "approach"
+        );
+
+        // A malformed request (no scope at all) still deserializes so the
+        // handler can reject it cleanly instead of killing the stream.
+        let malformed: Result<CreateElicitationParams, _> = serde_json::from_value(json!({
+            "mode": "form",
+            "message": "scopeless"
+        }));
+        assert!(malformed.is_ok());
+
+        let cancel: CancelRequestParams =
+            serde_json::from_value(json!({ "requestId": 42 })).unwrap();
+        assert_eq!(cancel.request_id, json!(42));
+        let cancel: CancelRequestParams =
+            serde_json::from_value(json!({ "requestId": "req-9" })).unwrap();
+        assert_eq!(cancel.request_id, json!("req-9"));
+    }
+
+    #[test]
+    fn builds_the_three_elicitation_answers() {
+        assert_eq!(
+            elicitation_accept(Some(json!({ "approach": "extend" }))),
+            json!({ "action": "accept", "content": { "approach": "extend" } })
+        );
+        assert_eq!(elicitation_accept(None), json!({ "action": "accept" }));
+        assert_eq!(elicitation_decline(), json!({ "action": "decline" }));
+        assert_eq!(elicitation_cancel(), json!({ "action": "cancel" }));
     }
 }

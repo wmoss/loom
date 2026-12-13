@@ -34,6 +34,7 @@ pub mod kind {
     pub const TOOL_CALL: &str = "tool_call";
     pub const PLAN: &str = "plan";
     pub const PERMISSION_REQUEST: &str = "permission_request";
+    pub const ELICITATION_REQUEST: &str = "elicitation_request";
     pub const MODE_CHANGE: &str = "mode_change";
     pub const USAGE: &str = "usage";
     pub const TURN_END: &str = "turn_end";
@@ -88,7 +89,8 @@ pub async fn read_handoff_context(
                 "SELECT turn, seq, kind, payload, created_at FROM chat_blocks
                  WHERE session_id = ? AND (turn, seq) <= (?, ?)
                    AND (? IS NULL OR (turn, seq) > (?, ?))
-                   AND kind IN ('user_message', 'agent_message', 'plan', 'tool_call', 'handoff')
+                   AND kind IN ('user_message', 'agent_message', 'plan', 'tool_call',
+                               'elicitation_request', 'handoff')
                  ORDER BY turn DESC, seq DESC",
             )
             .bind(session)
@@ -340,6 +342,35 @@ fn summary_record(block: &ChatBlockView) -> Option<String> {
                 block.turn
             ))
         }
+        kind::ELICITATION_REQUEST => {
+            let message = p.get("message").and_then(Value::as_str)?.trim();
+            let outcome = p.get("outcome").filter(|o| !o.is_null());
+            let answer = match outcome {
+                None => "Answer (pending)".to_string(),
+                Some(outcome) => match outcome.get("action").and_then(Value::as_str) {
+                    Some("accept") => {
+                        let pairs: Vec<String> = outcome
+                            .get("content")
+                            .and_then(Value::as_object)
+                            .into_iter()
+                            .flatten()
+                            .map(|(key, value)| match value {
+                                Value::String(text) => format!("{key}: {text}"),
+                                other => format!("{key}: {other}"),
+                            })
+                            .collect();
+                        format!("Answer (accept): {}", pairs.join("; "))
+                    }
+                    Some("decline") => "Answer (decline)".to_string(),
+                    Some("cancel") => "Answer (cancel)".to_string(),
+                    _ => "Answer (pending)".to_string(),
+                },
+            };
+            Some(format!(
+                "[turn {} question]\n{message}\n{answer}\n",
+                block.turn
+            ))
+        }
         _ => None,
     }
 }
@@ -421,6 +452,7 @@ fn ref_id<'a>(kind: &str, payload: &'a Value) -> &'a str {
     let key = match kind {
         self::kind::TOOL_CALL => "tool_call_id",
         self::kind::PERMISSION_REQUEST => "request_id",
+        self::kind::ELICITATION_REQUEST => "request_id",
         _ => return "",
     };
     payload.get(key).and_then(Value::as_str).unwrap_or_default()
@@ -751,6 +783,169 @@ pub async fn resolve_permission(
     Ok(Some(view))
 }
 
+// -- elicitations -----------------------------------------------------------
+
+/// The journal's knowledge of an `elicitation_request`, looked up by its
+/// upstream `request_id`.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ElicitationOutcome {
+    /// No such request journaled.
+    Unknown,
+    /// Journaled, still awaiting an answer.
+    Open,
+    /// Answered with this action and submitted content (`accept` only).
+    Resolved {
+        action: String,
+        content: Option<Value>,
+    },
+}
+
+/// The current outcome of an `elicitation_request` identified by its upstream
+/// `request_id`. Lets a replayed elicitation frame decide whether to re-send a
+/// stored answer or re-adopt the still-open question.
+pub async fn elicitation_outcome(
+    db: &Db,
+    session_id: &str,
+    request_id: &str,
+) -> Result<ElicitationOutcome> {
+    let Some(block) = elicitation_block(db, session_id, request_id).await? else {
+        return Ok(ElicitationOutcome::Unknown);
+    };
+    Ok(match block.payload.get("outcome") {
+        Some(Value::Null) | None => ElicitationOutcome::Open,
+        Some(outcome) => match outcome.get("action").and_then(Value::as_str) {
+            Some(action) => ElicitationOutcome::Resolved {
+                action: action.to_string(),
+                content: outcome.get("content").filter(|c| !c.is_null()).cloned(),
+            },
+            None => ElicitationOutcome::Open,
+        },
+    })
+}
+
+/// The journaled `elicitation_request` block carrying `request_id`, found
+/// through the indexed `ref_id` like the permission twin.
+async fn elicitation_block(
+    db: &Db,
+    session_id: &str,
+    request_id: &str,
+) -> Result<Option<ChatBlockView>> {
+    let row = sqlx::query_as::<_, ChatBlockRow>(
+        "SELECT turn, seq, kind, payload, created_at FROM chat_blocks
+         WHERE session_id = ? AND kind = ? AND ref_id = ?
+         ORDER BY turn ASC, seq ASC LIMIT 1",
+    )
+    .bind(session_id)
+    .bind(kind::ELICITATION_REQUEST)
+    .bind(request_id)
+    .fetch_optional(db)
+    .await?;
+    Ok(row.map(ChatBlockView::from))
+}
+
+/// A resolved outcome for a journaled elicitation. `content` rides an accept;
+/// `reason` names the non-interactive settlement (`policy_declined`,
+/// `agent_cancelled`, `turn_cancelled`, `runtime_stopped`) or is `null` for a
+/// human answer.
+pub fn elicitation_outcome_payload(
+    action: &str,
+    content: Option<&Value>,
+    by: &str,
+    reason: Option<&str>,
+) -> Value {
+    json!({
+        "action": action,
+        "content": content.cloned().unwrap_or(Value::Null),
+        "by": by,
+        "at": now_iso(),
+        "automatic": reason.is_some(),
+        "reason": reason,
+    })
+}
+
+/// Resolve an open `elicitation_request` with the given outcome payload.
+/// Returns `None` if the request is already resolved or absent, so a
+/// double-answer or replayed cancellation never rewrites the first outcome.
+pub async fn resolve_elicitation(
+    db: &Db,
+    session_id: &str,
+    request_id: &str,
+    outcome: Value,
+) -> Result<Option<ChatBlockView>> {
+    let Some(mut view) = elicitation_block(db, session_id, request_id).await? else {
+        return Ok(None);
+    };
+    if !view
+        .payload
+        .get("outcome")
+        .map(Value::is_null)
+        .unwrap_or(true)
+    {
+        return Ok(None);
+    }
+    if let Value::Object(map) = &mut view.payload {
+        map.insert("outcome".to_string(), outcome);
+    }
+    sqlx::query("UPDATE chat_blocks SET payload = ? WHERE session_id = ? AND turn = ? AND seq = ?")
+        .bind(view.payload.to_string())
+        .bind(session_id)
+        .bind(view.turn)
+        .bind(view.seq)
+        .execute(db)
+        .await?;
+    Ok(Some(view))
+}
+
+/// Resolve every still-open `elicitation_request` for a session with the
+/// automatic `cancelled` outcome, so a teardown, crash cleanup, or respawn
+/// never leaves a question the adapter can no longer settle looking
+/// interactive. Returns the resolved blocks in journal order.
+pub async fn cancel_open_elicitations(
+    db: &Db,
+    session_id: &str,
+    reason: &str,
+) -> Result<Vec<ChatBlockView>> {
+    let rows = sqlx::query_as::<_, ChatBlockRow>(
+        "SELECT turn, seq, kind, payload, created_at FROM chat_blocks
+         WHERE session_id = ? AND kind = ? ORDER BY turn ASC, seq ASC",
+    )
+    .bind(session_id)
+    .bind(kind::ELICITATION_REQUEST)
+    .fetch_all(db)
+    .await?;
+    let mut resolved = Vec::new();
+    for mut block in rows.into_iter().map(ChatBlockView::from) {
+        if !block
+            .payload
+            .get("outcome")
+            .map(Value::is_null)
+            .unwrap_or(true)
+        {
+            continue;
+        }
+        let outcome = elicitation_outcome_payload("cancel", None, "loom", Some(reason));
+        if resolve_elicitation(db, session_id, request_id_of(&block), outcome.clone())
+            .await?
+            .is_some()
+        {
+            if let Value::Object(map) = &mut block.payload {
+                map.insert("outcome".to_string(), outcome);
+            }
+            resolved.push(block);
+        }
+    }
+    Ok(resolved)
+}
+
+/// The `request_id` an elicitation block carries in its payload.
+fn request_id_of(block: &ChatBlockView) -> &str {
+    block
+        .payload
+        .get("request_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+}
+
 /// Whether a `tool_call` block for `tool_call_id` is already journaled — the
 /// idempotency check that keeps a replayed terminal tool-call frame from
 /// re-journaling the block at a fresh seq (tool calls have no `(turn, seq)`
@@ -913,6 +1108,24 @@ fn preview_line(b: &ChatBlockView) -> String {
                 None => "pending",
             };
             format!("[permission] {title} ({outcome})")
+        }
+        kind::ELICITATION_REQUEST => {
+            let message = p.get("message").and_then(Value::as_str).unwrap_or("");
+            let first_line = message
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .unwrap_or_default();
+            let outcome = match p.get("outcome") {
+                Some(Value::Null) | None => "pending",
+                Some(outcome) => match outcome.get("action").and_then(Value::as_str) {
+                    Some("accept") => "accepted",
+                    Some("decline") => "declined",
+                    Some("cancel") => "cancelled",
+                    _ => "pending",
+                },
+            };
+            format!("[question] {first_line} ({outcome})")
         }
         kind::MODE_CHANGE => format!("[mode] {}", text("mode_id")),
         kind::USAGE => match (
@@ -1473,5 +1686,209 @@ mod tests {
         assert!(omitted);
         assert!(tail.chars().count() <= 60);
         assert!(tail.contains("Record truncated"));
+    }
+
+    fn elicitation_payload(request_id: &str, outcome: Value) -> Value {
+        json!({
+            "request_id": request_id,
+            "mode": "form",
+            "message": "The new request conflicts with reviewed work.\nHow should I proceed?",
+            "tool_call_id": null,
+            "requested_schema": { "type": "object", "properties": {}, "required": [] },
+            "outcome": outcome,
+        })
+    }
+
+    #[tokio::test]
+    async fn elicitation_resolution_is_idempotent_by_request_id() {
+        let db = crate::db::connect_in_memory().await.unwrap();
+        let s = seed_session(&db).await;
+        insert(
+            &db,
+            &s,
+            0,
+            1,
+            kind::ELICITATION_REQUEST,
+            &elicitation_payload("el-1", Value::Null),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            elicitation_outcome(&db, &s, "el-1").await.unwrap(),
+            ElicitationOutcome::Open
+        );
+        assert_eq!(
+            elicitation_outcome(&db, &s, "el-absent").await.unwrap(),
+            ElicitationOutcome::Unknown
+        );
+
+        let content = json!({ "approach": "extend" });
+        let resolved = resolve_elicitation(
+            &db,
+            &s,
+            "el-1",
+            elicitation_outcome_payload("accept", Some(&content), "wmoss", None),
+        )
+        .await
+        .unwrap()
+        .expect("open question resolves");
+        assert_eq!(resolved.payload["outcome"]["action"], "accept");
+        assert_eq!(resolved.payload["outcome"]["content"], content);
+        assert_eq!(resolved.payload["outcome"]["automatic"], false);
+
+        // A second resolve is a no-op: the first answer stands.
+        assert!(resolve_elicitation(
+            &db,
+            &s,
+            "el-1",
+            elicitation_outcome_payload("decline", None, "someone-else", None),
+        )
+        .await
+        .unwrap()
+        .is_none());
+        assert_eq!(
+            elicitation_outcome(&db, &s, "el-1").await.unwrap(),
+            ElicitationOutcome::Resolved {
+                action: "accept".to_string(),
+                content: Some(content),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn open_elicitations_cancel_atomically_and_leave_resolved_ones_alone() {
+        let db = crate::db::connect_in_memory().await.unwrap();
+        let s = seed_session(&db).await;
+        insert(
+            &db,
+            &s,
+            0,
+            1,
+            kind::ELICITATION_REQUEST,
+            &elicitation_payload("el-open", Value::Null),
+        )
+        .await
+        .unwrap();
+        insert(
+            &db,
+            &s,
+            0,
+            2,
+            kind::ELICITATION_REQUEST,
+            &elicitation_payload(
+                "el-done",
+                elicitation_outcome_payload("decline", None, "wmoss", None),
+            ),
+        )
+        .await
+        .unwrap();
+        // A different kind sharing the ref_id index must not be swept up.
+        insert(
+            &db,
+            &s,
+            0,
+            3,
+            kind::PERMISSION_REQUEST,
+            &json!({ "request_id": "el-open", "options": [], "outcome": null }),
+        )
+        .await
+        .unwrap();
+
+        let cancelled = cancel_open_elicitations(&db, &s, "runtime_stopped")
+            .await
+            .unwrap();
+        assert_eq!(cancelled.len(), 1);
+        assert_eq!(cancelled[0].payload["request_id"], "el-open");
+        assert_eq!(cancelled[0].payload["outcome"]["action"], "cancel");
+        assert_eq!(cancelled[0].payload["outcome"]["automatic"], true);
+        assert_eq!(cancelled[0].payload["outcome"]["reason"], "runtime_stopped");
+        assert_eq!(
+            elicitation_outcome(&db, &s, "el-done").await.unwrap(),
+            ElicitationOutcome::Resolved {
+                action: "decline".to_string(),
+                content: None,
+            }
+        );
+        assert!(cancel_open_elicitations(&db, &s, "runtime_stopped")
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn preview_renders_the_question_line_and_its_outcome() {
+        let block = |kind: &str, payload: Value| ChatBlockView {
+            turn: 0,
+            seq: 0,
+            kind: kind.to_string(),
+            payload,
+            created_at: String::new(),
+        };
+        let open = block(
+            kind::ELICITATION_REQUEST,
+            elicitation_payload("el-1", Value::Null),
+        );
+        assert!(preview_text(&[open], 1)
+            .contains("[question] The new request conflicts with reviewed work. (pending)"),);
+        let accepted = block(
+            kind::ELICITATION_REQUEST,
+            elicitation_payload(
+                "el-1",
+                elicitation_outcome_payload(
+                    "accept",
+                    Some(&json!({"approach": "extend"})),
+                    "wmoss",
+                    None,
+                ),
+            ),
+        );
+        assert!(preview_text(&[accepted], 1)
+            .contains("[question] The new request conflicts with reviewed work. (accepted)"));
+    }
+
+    #[tokio::test]
+    async fn handoff_summary_carries_the_question_and_answer() {
+        let db = crate::db::connect_in_memory().await.unwrap();
+        let session = seed_session(&db).await;
+        insert(
+            &db,
+            &session,
+            0,
+            0,
+            kind::USER_MESSAGE,
+            &json!({"text":"add the checkbox","by":null}),
+        )
+        .await
+        .unwrap();
+        insert(
+            &db,
+            &session,
+            0,
+            1,
+            kind::ELICITATION_REQUEST,
+            &elicitation_payload(
+                "el-1",
+                elicitation_outcome_payload(
+                    "accept",
+                    Some(&json!({ "approach": "extend", "notes": "keep it reviewed" })),
+                    "wmoss",
+                    None,
+                ),
+            ),
+        )
+        .await
+        .unwrap();
+        let through = max_turn_seq(&db, &session).await.unwrap();
+        let context = read_handoff_context(&db, &session, through, "finish it", 10_000, 1, 10_000)
+            .await
+            .unwrap();
+        assert!(context.summary_request.contains("add the checkbox"));
+        assert!(context
+            .summary_request
+            .contains("[turn 0 question]\nThe new request conflicts with reviewed work."));
+        assert!(context
+            .summary_request
+            .contains("Answer (accept): approach: extend; notes: keep it reviewed"));
     }
 }

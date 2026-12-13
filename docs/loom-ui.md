@@ -107,6 +107,21 @@ Permission requests and runtime controls stay in
 the conversation that produced them; elapsed quiet time is evidence, not an
 automatic “stuck” verdict.
 
+An agent question (`elicitation/create`) renders inline as an **ElicitationCard**
+in the same interactive family as the permission card: amber left rule and soft
+wash while open, plain-text prompt (URLs are never auto-linked in form mode),
+and a form derived from the question's schema — radio groups for short
+single-selects, a dropdown past five options, checkboxes for booleans and
+multi-selects, typed inputs for strings, numbers, and dates. Client-side
+validation mirrors the server's, so a rejected submit keeps every typed value
+and marks the offending fields. Out-of-subset fields explain themselves and
+leave **Decline** / **Dismiss** as the answer. A settled question collapses to
+a one-line receipt naming the chosen options, who answered, and when. While a
+question is open the live status reads **Waiting for your answer**, the session
+carries the loud `question` attention tag, and automatic input delivery holds
+— no steering or auto-interrupt perturbs the turn until the operator answers
+or stops it themselves.
+
 Loom loads earlier journal pages until it reaches dialogue or the beginning of
 the conversation. ACP tool runs stay collapsed by default and show counts for
 actions, previews, and failures. Open a run to see its ordered reasoning and tool

@@ -213,6 +213,7 @@ export type ChatBlockKind =
   | 'tool_call'
   | 'plan'
   | 'permission_request'
+  | 'elicitation_request'
   | 'mode_change'
   | 'usage'
   | 'turn_end'
@@ -300,6 +301,61 @@ export interface UsagePayload {
   cost?: AcpCost | null;
   reset?: boolean;
 }
+
+// --- ACP form elicitation ---------------------------------------------------
+// `ElicitationPayload.requested_schema` mirrors the ACP form-mode JSON-Schema
+// subset: an object of primitive properties. The shapes below are the browser's
+// reading of that free-form JSON (the journal stores it opaque).
+
+export interface ElicitationPropertySchema {
+  type?: string;
+  title?: string;
+  description?: string;
+  format?: string;
+  minLength?: number;
+  maxLength?: number;
+  minimum?: number;
+  maximum?: number;
+  /** Untitled single-select values. */
+  enum?: string[];
+  /** Optional display names aligned with `enum`. */
+  enumNames?: string[];
+  /** Titled single-select choices (`{ const, title }`). */
+  oneOf?: { const: string; title?: string }[];
+  /** Multi-select: `items` holds an enum or `anyOf` consts. */
+  items?: { type?: string; enum?: string[]; anyOf?: { const: string; title?: string }[] };
+  minItems?: number;
+  maxItems?: number;
+  /** The schema's suggested initial value, seeded into the draft. */
+  default?: string | number | boolean | string[];
+}
+
+export interface ElicitationSchema {
+  type: 'object';
+  title?: string;
+  description?: string;
+  properties: Record<string, ElicitationPropertySchema>;
+  required?: string[];
+}
+
+export interface ElicitationOutcome {
+  action: 'accept' | 'decline' | 'cancel';
+  content: Record<string, unknown> | null;
+  by: string;
+  at: string;
+  automatic: boolean;
+  reason: string | null;
+}
+
+export interface ElicitationPayload {
+  request_id: string;
+  mode: string;
+  message: string;
+  tool_call_id: string | null;
+  requested_schema: ElicitationSchema | null;
+  outcome: ElicitationOutcome | null;
+}
+
 export interface TurnEndPayload {
   stop_reason: string;
 }
