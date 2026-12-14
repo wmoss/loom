@@ -9,6 +9,7 @@ import {
   messageOf,
   remedyAction,
   remedyButtonAction,
+  runtimeAttachable,
   sessionAncestry,
   signalChips,
   transitionProgress,
@@ -181,6 +182,13 @@ test('a running session offers suspend alongside archive', () => {
     ['suspend', 'archive', 'remove'],
   );
   assert.equal(remedyAction(session), null);
+});
+
+test('a terminal only reattaches while the runtime is cleanly running', () => {
+  assert.equal(runtimeAttachable({ status: 'running', transition: null }), true);
+  assert.equal(runtimeAttachable({ status: 'suspended', transition: null }), false);
+  assert.equal(runtimeAttachable({ status: 'running', transition: { kind: 'suspending' } }), false);
+  assert.equal(runtimeAttachable({ status: 'suspended', transition: { kind: 'waking' } }), false);
 });
 
 test('suspending and waking transitions get their own labels', () => {
