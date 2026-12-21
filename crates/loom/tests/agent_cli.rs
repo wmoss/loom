@@ -106,6 +106,51 @@ fn restricted_launch_policy() -> session_mod::SessionLaunchPolicy {
     }
 }
 
+/// The launch policy a signed-in user's own interactive launch carries: the
+/// creator identity that makes its sessions eligible for their personal
+/// instructions.
+fn user_launch_policy() -> session_mod::SessionLaunchPolicy {
+    session_mod::SessionLaunchPolicy {
+        creator_kind: "user".to_string(),
+        creator_subject: "rjpower".to_string(),
+        ..launch_policy()
+    }
+}
+
+/// Seed a session a signed-in user launched (`created_by` + a user creator
+/// kind), as a real interactive launch would.
+async fn seed_user_session(
+    db: &weaver_core::db::Db,
+    id: &str,
+    branch_id: &str,
+    policy: &session_mod::SessionLaunchPolicy,
+) -> loom::session::Session {
+    session_mod::insert_with_policy(
+        db,
+        &session_mod::NewSession {
+            id: id.to_string(),
+            branch_id: branch_id.to_string(),
+            work_dir: "/repo".to_string(),
+            term_session: format!("weaver-{id}"),
+            agent_kind: "claude".to_string(),
+            model: String::new(),
+            effort: String::new(),
+            status: "running".to_string(),
+            github_repo: None,
+            parent_branch_id: None,
+            managed_by: None,
+            created_by: Some("rjpower".to_string()),
+            protocol: "acp".to_string(),
+            origin: "user".to_string(),
+            class: "interactive".to_string(),
+            tracking_issue_id: None,
+        },
+        policy,
+    )
+    .await
+    .unwrap()
+}
+
 /// A running loom server, isolated in its own temp `WEAVER_HOME`/sqlite db,
 /// with one branch row seeded — the target `$WEAVER_BRANCH` names, exactly as
 /// loom would set it for a real session — plus the session running on it and
@@ -291,6 +336,60 @@ impl Env {
             String::from_utf8_lossy(&out.stderr),
         );
         String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// Run the Loom binary as another session's credential with `stdin` piped
+    /// in — how the SessionStart hook's `source` payload is driven.
+    fn run_with_stdin_as(
+        &self,
+        branch_id: &str,
+        token: &str,
+        args: &[&str],
+        stdin: &str,
+    ) -> String {
+        let mut child = Command::new(loom_bin())
+            .args(args)
+            .env("WEAVER_API", format!("http://{}", self.addr))
+            .env("WEAVER_BRANCH", branch_id)
+            .env("LOOM_TOKEN", token)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("failed to spawn weaver");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().expect("weaver did not exit");
+        assert!(
+            out.status.success(),
+            "weaver {args:?} failed as {branch_id}: {} / {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// Register a second session on its own branch, attributed to the signed-in
+    /// user with the given launch policy, returning its branch id and
+    /// credential.
+    async fn add_user_session(
+        &self,
+        id: &str,
+        branch_name: &str,
+        policy: &session_mod::SessionLaunchPolicy,
+    ) -> (String, String) {
+        let branch = weaver_core::branch::upsert(&self.db, &self.repo_root, branch_name, "main")
+            .await
+            .unwrap();
+        seed_user_session(&self.db, id, &branch.id, policy).await;
+        let token = auth::create_session_token(&self.db, None, id, &branch.id)
+            .await
+            .unwrap();
+        (branch.id, token)
     }
 
     async fn replace_token_capabilities(&self, capabilities: Vec<String>) {
@@ -1249,6 +1348,164 @@ async fn session_start_hook_after_compaction_replays_the_concise_summary() {
     assert!(
         log.contains("session-start"),
         "the hook should record a session-start event: {log}"
+    );
+}
+
+/// After a context compaction the replay carries the launching user's *live*
+/// personal instructions: the hook reads them on demand through
+/// `sessions.user_instructions.get`, so edits made after the session launched
+/// are what the next compaction sees — not the text frozen in the opening
+/// prompt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn session_start_hook_compact_replays_live_user_instructions() {
+    let env = Env::start().await;
+    loom::auth::set_user_instructions(&env.db, "rjpower", "Prefer short replies.")
+        .await
+        .unwrap();
+    let (branch_id, token) = env
+        .add_user_session(
+            "sess-user-instr",
+            "user-instructions",
+            &user_launch_policy(),
+        )
+        .await;
+
+    let payload = r#"{"hook_event_name":"SessionStart","source":"compact"}"#;
+    let out = env.run_with_stdin_as(
+        &branch_id,
+        &token,
+        &["hook", "--event", "session-start"],
+        payload,
+    );
+    assert!(
+        out.contains("Context was just compacted"),
+        "compact replay should re-orient the agent: {out}"
+    );
+    assert!(
+        out.contains("## User instructions") && out.contains("Prefer short replies."),
+        "compact replay should carry the owner's live instructions: {out}"
+    );
+
+    // The read is live: an edit made after launch is what comes back next.
+    loom::auth::set_user_instructions(&env.db, "rjpower", "Prefer examples instead.")
+        .await
+        .unwrap();
+    let out = env.run_with_stdin_as(
+        &branch_id,
+        &token,
+        &["hook", "--event", "session-start"],
+        payload,
+    );
+    assert!(
+        out.contains("Prefer examples instead."),
+        "a live edit should replace the replayed instructions: {out}"
+    );
+    assert!(
+        !out.contains("Prefer short replies."),
+        "the stale instructions must be gone: {out}"
+    );
+}
+
+/// `/clear` discards the opening prompt along with the instructions it
+/// carried, so the `clear` replay re-feeds the full primer plus the owner's
+/// live personal instructions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn session_start_hook_clear_appends_user_instructions() {
+    let env = Env::start().await;
+    loom::auth::set_user_instructions(&env.db, "rjpower", "Answer in bullet points.")
+        .await
+        .unwrap();
+    let (branch_id, token) = env
+        .add_user_session(
+            "sess-user-clear",
+            "user-instructions-clear",
+            &user_launch_policy(),
+        )
+        .await;
+
+    let payload = r#"{"hook_event_name":"SessionStart","source":"clear"}"#;
+    let out = env.run_with_stdin_as(
+        &branch_id,
+        &token,
+        &["hook", "--event", "session-start"],
+        payload,
+    );
+    assert!(
+        out.contains("detached Loom session"),
+        "clear should replay the full primer: {out}"
+    );
+    assert!(
+        out.contains("## User instructions") && out.contains("Answer in bullet points."),
+        "clear should re-feed the owner's instructions: {out}"
+    );
+    assert!(
+        !out.contains("Context was just compacted"),
+        "clear must not use the compaction replay: {out}"
+    );
+}
+
+/// A genuine start or resume must not re-inject the user's instructions: the
+/// opening prompt already carries them, and a second copy would duplicate
+/// them in context.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn session_start_hook_startup_and_resume_do_not_duplicate_user_instructions() {
+    let env = Env::start().await;
+    loom::auth::set_user_instructions(&env.db, "rjpower", "Prefer short replies.")
+        .await
+        .unwrap();
+    let (branch_id, token) = env
+        .add_user_session(
+            "sess-user-start",
+            "user-instructions-start",
+            &user_launch_policy(),
+        )
+        .await;
+
+    for source in ["startup", "resume"] {
+        let payload = format!(r#"{{"hook_event_name":"SessionStart","source":"{source}"}}"#);
+        let out = env.run_with_stdin_as(
+            &branch_id,
+            &token,
+            &["hook", "--event", "session-start"],
+            &payload,
+        );
+        assert!(
+            out.contains("detached Loom session"),
+            "{source} should replay the full primer: {out}"
+        );
+        assert!(
+            !out.contains("## User instructions") && !out.contains("Prefer short replies."),
+            "{source} must not duplicate the user instructions: {out}"
+        );
+    }
+}
+
+/// Ineligible sessions receive nothing: an unattributed engine session reads
+/// empty even when the deployment's owner has instructions set. (A restricted
+/// profile is ineligible server-side too, but it never runs this hook in
+/// production — `weaver/compaction-v2` installs no hooks on restricted
+/// sessions — so its omission is covered by the policy unit tests.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn session_start_hook_omits_user_instructions_for_ineligible_sessions() {
+    let env = Env::start().await;
+    loom::auth::set_user_instructions(&env.db, "rjpower", "Prefer short replies.")
+        .await
+        .unwrap();
+    let payload = r#"{"hook_event_name":"SessionStart","source":"compact"}"#;
+
+    // The default fixture session has no creator: engine-created, ineligible.
+    let out = env.run_with_stdin(&["hook", "--event", "session-start"], payload);
+    assert!(
+        out.contains("Context was just compacted"),
+        "the replay itself must still run: {out}"
+    );
+    assert!(
+        !out.contains("## User instructions") && !out.contains("Prefer short replies."),
+        "an unattributed session must not receive user instructions: {out}"
     );
 }
 

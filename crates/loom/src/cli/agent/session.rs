@@ -185,13 +185,42 @@ fn read_hook_source() -> Option<String> {
 /// The concise Loom re-orientation replayed after a context compaction: a short
 /// reminder that this is still a Loom session, the supplied catch-up summary,
 /// and the load-bearing rules an agent must not lose (status, no blocking TUI
-/// prompts, PR-not-merge, and typed result delivery).
-fn compact_replay(b: &BranchView, summary: &str) -> String {
+/// prompts, PR-not-merge, and typed result delivery). The launching user's live
+/// personal instructions trail it, so a compacted agent still honors them.
+fn compact_replay(b: &BranchView, summary: &str, user_instructions: Option<&str>) -> String {
     let summary = summary.trim_end();
-    format!(
+    let mut replay = format!(
         "Context was just compacted — you are still in a **Loom session** on branch `{branch}` (a detached agent workstream in a git worktree; the user reviews asynchronously via the Loom dashboard, not this terminal). Re-orientation:\n\n{summary}\n\nQuick commands: `loom help` (discover), `loom permissions show` (access), `loom channels read` (messages), `loom status set --tag ok --message \"working\"` (progress; use `attention` or `blocked` when a person must act). Read a child's result with `loom channels read --channel <child-id> --kinds result`; finish delegated work with `loom channels send --kind result \"<outcome>\"`. State questions as plain text and raise attention; finish by opening a PR rather than merging.\n",
         branch = b.branch,
-    )
+    );
+    if let Some(section) = user_instructions.and_then(weaver_core::agent::user_instructions_section)
+    {
+        let trimmed_len = replay.trim_end_matches('\n').len();
+        replay.truncate(trimmed_len);
+        replay.push_str("\n\n");
+        replay.push_str(&section);
+        replay.push('\n');
+    }
+    replay
+}
+
+/// The session's live personal instructions over its own credential — the
+/// on-demand `sessions.user_instructions.get` read, empty for an ineligible
+/// session. Best-effort by design: a failure logs to stderr and degrades to
+/// `None` so a compaction or `/clear` replay never breaks on it.
+async fn fetch_user_instructions(client: &weaver_api::Client, key: &str) -> Option<String> {
+    match client
+        .invoke::<sessions::user_instructions::Op>(&sessions::user_instructions::Input {
+            session: key.to_string(),
+        })
+        .await
+    {
+        Ok(view) => (!view.instructions.trim().is_empty()).then_some(view.instructions),
+        Err(e) => {
+            eprintln!("loom hook: user instructions unavailable: {e}");
+            None
+        }
+    }
 }
 
 async fn cmd_hook(event: String) -> Result<()> {
@@ -233,14 +262,36 @@ async fn cmd_hook(event: String) -> Result<()> {
         if is_session_start {
             // After a compaction the agent has lost its working context but the
             // session is unchanged — replay a concise re-orientation (the
-            // `loom summary` catch-up) rather than the full repository primer. On a
-            // genuine start/resume/clear, inject the full primer.
+            // `loom summary` catch-up) rather than the full repository primer,
+            // plus the user's live personal instructions. On `/clear` the opening
+            // prompt is gone too, so the full primer carries them as well. A
+            // genuine start/resume injects the primer only: the opening prompt
+            // already carries the user's instructions there, and re-injecting
+            // would duplicate them.
+            let is_clear = source.as_deref() == Some("clear");
             let b = client
-                .invoke::<sessions::status::get::Op>(&sessions::status::get::Input { session: key })
+                .invoke::<sessions::status::get::Op>(&sessions::status::get::Input {
+                    session: key.clone(),
+                })
                 .await?;
             let context = if is_compact {
                 let summary = render_summary(&client, &b).await.unwrap_or_default();
-                compact_replay(&b, &summary)
+                let user_instructions = fetch_user_instructions(&client, &key).await;
+                compact_replay(&b, &summary, user_instructions.as_deref())
+            } else if is_clear {
+                let mut primer = weaver_md_for_branch(&b);
+                if let Some(instructions) = fetch_user_instructions(&client, &key).await {
+                    if let Some(section) =
+                        weaver_core::agent::user_instructions_section(&instructions)
+                    {
+                        let trimmed_len = primer.trim_end_matches('\n').len();
+                        primer.truncate(trimmed_len);
+                        primer.push_str("\n\n");
+                        primer.push_str(&section);
+                        primer.push('\n');
+                    }
+                }
+                primer
             } else {
                 weaver_md_for_branch(&b)
             };

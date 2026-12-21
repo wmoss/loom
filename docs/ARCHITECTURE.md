@@ -846,7 +846,7 @@ custom agent whose `reports_status` is off — start `running` immediately:
 
 | Claude hook event | shells out to |
 |---|---|
-| `SessionStart` | `loom hook --event session-start` (also injects `additionalContext`: a repository `WEAVER.md` override, or Loom's compact code-registered primer, on a genuine start/resume/clear; after a **compaction** it injects a `loom summary` re-orientation) |
+| `SessionStart` | `loom hook --event session-start` (also injects `additionalContext`: a repository `WEAVER.md` override, or Loom's compact code-registered primer, on a genuine start/resume/clear; after a **compaction** it injects a `loom summary` re-orientation; compact/clear replays also carry the launching user's live personal instructions) |
 | `UserPromptSubmit` | `loom hook --event working` |
 | `Notification` | `loom hook --event waiting` |
 | `Stop` | `loom hook --event idle` |
@@ -892,6 +892,17 @@ the same concise `loom summary` replay:
   `harnesses::opencode`. (On a goal-less Weaver launch Codex carries the primer
   twice — opening prompt plus hook — the same trade-off Claude-over-ACP makes
   with `appendSystemPrompt`.)
+
+The replay paths also re-deliver the launching user's personal instructions
+(**Settings → Personal → Instructions**, stored under the reserved
+`agent.instructions` preference key). An eligible session — a non-restricted
+interactive session a named user launched, or its delegated children — carries
+them in the opening prompt at session start and in the handoff bootstrap on
+provider handoff; the compaction and `/clear` replays fetch the *live* text over
+`sessions.user_instructions.get` so later edits apply, while a genuine
+start/resume deliberately does not re-inject (the opening prompt already carries
+them). GitHub, Slack, watch/automation, restricted-profile, and engine-created
+sessions never receive them.
 
 The hooks also stamp a soothing, **quiet `idle` tag** — the calm "resting, no one
 needed" state, deliberately *not* on the loud ladder, so an idle agent never

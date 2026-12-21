@@ -13,6 +13,7 @@ pub mod channels;
 pub mod issues;
 pub mod mcps;
 pub mod permissions;
+pub mod preferences;
 pub mod profiles;
 pub mod reviews;
 pub mod session_layout;

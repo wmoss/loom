@@ -1143,6 +1143,27 @@ pub mod scratch {
     }
 }
 
+pub mod user_instructions {
+    use super::prelude::*;
+
+    /// The live personal instructions this session is eligible to receive —
+    /// fetched on demand by the session-start hook for compaction and `/clear`
+    /// replay, so the agent re-reads the owner's current markdown rather than
+    /// the text frozen at launch. Empty when the session is not eligible (a
+    /// restricted profile, automation, or a GitHub/Slack/watch ancestry) or
+    /// its owner has none set.
+    // No CLI: the agent fetches it in-process; an operator reads their own via
+    // `preferences instructions get`.
+    #[operation(id = "sessions.user_instructions.get", actor = SessionOnly, scope = Session,
+                risk = Read, grants = ["loom/sessions/read@v1"])]
+    pub struct Input {
+        #[operand(context)]
+        pub session: String,
+    }
+
+    pub type Output = SessionUserInstructionsView;
+}
+
 pub mod send {
     use super::prelude::*;
 
@@ -1597,6 +1618,7 @@ static OPERATIONS: &[&OperationSpec] = &[
     scratch::list::SPEC,
     scratch::write::SPEC,
     scratch::delete::SPEC,
+    user_instructions::SPEC,
     update::SPEC,
     delete::SPEC,
     config::set::SPEC,

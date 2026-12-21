@@ -2519,6 +2519,31 @@ pub async fn resume_prompt_files(
         if f.exists() {
             match branch_mod::current_goal(&st.db, branch).await {
                 Ok(goal) => {
+                    // Append the launching user's live personal instructions when
+                    // the refreshed goal is non-empty, so a cold resume keeps
+                    // current preferences without turning an empty goal into a
+                    // preferences-only prompt.
+                    let mut goal = goal;
+                    if !goal.trim().is_empty() {
+                        match crate::auth::eligible_user_instructions_for_session(&st.db, session)
+                            .await
+                        {
+                            Ok(Some(instructions)) => {
+                                if let Some(section) =
+                                    weaver_core::agent::user_instructions_section(&instructions)
+                                {
+                                    goal.push_str("\n\n");
+                                    goal.push_str(&section);
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(e) => tracing::warn!(
+                                error = %e,
+                                session = %session.id,
+                                "failed to resolve user instructions for resume"
+                            ),
+                        }
+                    }
                     if let Err(e) = tokio::fs::write(&f, &goal).await {
                         tracing::warn!(error = %e, "failed to refresh goal.txt on resume");
                     }

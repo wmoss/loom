@@ -759,6 +759,233 @@ pub async fn apply_user_preferences(
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Personal agent instructions
+// ---------------------------------------------------------------------------
+
+/// The reserved `user_preferences` key holding a user's personal agent
+/// instructions. Deliberately outside the scalar UI-preference registry
+/// (`PERSONAL_PREFERENCE_KEYS`), so `preferences.get` never serves it as a
+/// deployment-defaulted scalar and `preferences.patch` rejects it as unknown.
+pub const USER_INSTRUCTIONS_KEY: &str = "agent.instructions";
+
+/// A user's stored personal agent instructions.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UserInstructionsRecord {
+    /// The stored markdown, trimmed. Empty when unset.
+    pub instructions: String,
+    /// When the instructions were last saved, or `None` when unset.
+    pub updated_at: Option<String>,
+}
+
+/// A user's personal agent instructions, or the empty record when they have
+/// none.
+pub async fn user_instructions(db: &Db, username: &str) -> Result<UserInstructionsRecord> {
+    let row = sqlx::query(
+        "SELECT value, updated_at FROM user_preferences WHERE username = ? AND key = ?",
+    )
+    .bind(username)
+    .bind(USER_INSTRUCTIONS_KEY)
+    .fetch_optional(db)
+    .await?;
+    Ok(match row {
+        Some(row) => UserInstructionsRecord {
+            instructions: row.get("value"),
+            updated_at: Some(row.get("updated_at")),
+        },
+        None => UserInstructionsRecord::default(),
+    })
+}
+
+/// Set (or, with empty or all-whitespace markdown, clear) a user's personal
+/// agent instructions. Over-length input is refused; stored text is trimmed.
+pub async fn set_user_instructions(
+    db: &Db,
+    username: &str,
+    instructions: &str,
+) -> Result<UserInstructionsRecord> {
+    if instructions.len() > weaver_core::agent::MAX_USER_INSTRUCTIONS_BYTES {
+        return Err(anyhow!(
+            "instructions exceed the {} byte cap",
+            weaver_core::agent::MAX_USER_INSTRUCTIONS_BYTES
+        ));
+    }
+    let trimmed = instructions.trim();
+    if trimmed.is_empty() {
+        sqlx::query("DELETE FROM user_preferences WHERE username = ? AND key = ?")
+            .bind(username)
+            .bind(USER_INSTRUCTIONS_KEY)
+            .execute(db)
+            .await?;
+        return Ok(UserInstructionsRecord::default());
+    }
+    let updated_at = now_iso();
+    sqlx::query(
+        "INSERT INTO user_preferences (username, key, value, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(username, key) DO UPDATE SET
+           value = excluded.value,
+           updated_at = excluded.updated_at",
+    )
+    .bind(username)
+    .bind(USER_INSTRUCTIONS_KEY)
+    .bind(trimmed)
+    .bind(&updated_at)
+    .execute(db)
+    .await?;
+    Ok(UserInstructionsRecord {
+        instructions: trimmed.to_string(),
+        updated_at: Some(updated_at),
+    })
+}
+
+/// How far `eligible_user_instructions_*` may walk up a session's
+/// `parent_session_id` chain before giving up. Real delegation trees are a
+/// handful of hops deep; the cap exists so a corrupted cycle cannot spin.
+const USER_INSTRUCTIONS_MAX_ANCESTRY_HOPS: usize = 64;
+
+struct SessionEligibility<'a> {
+    origin: &'a str,
+    class: &'a str,
+    restricted: bool,
+    managed_by: Option<&'a str>,
+    creator_kind: &'a str,
+    created_by: Option<&'a str>,
+    parent_session_id: Option<&'a str>,
+}
+
+/// Resolve which human user's personal instructions a session is eligible to
+/// receive, if any.
+///
+/// Eligibility requires a non-restricted interactive session that nobody
+/// manages, created by a named user. For agent-delegated children, the walk
+/// stops at the nearest ancestor that identifies its own creator: a human
+/// interactive creator (`creator_kind == "user"` or `origin == "user"`) owns
+/// the subtree, while any non-`agent` trigger/automation origin is terminal
+/// ineligible.
+async fn eligible_instructions_owner(
+    db: &Db,
+    input: &SessionEligibility<'_>,
+) -> Result<Option<String>> {
+    if input.restricted || input.class != "interactive" || input.managed_by.is_some() {
+        return Ok(None);
+    }
+    if input.created_by.map(str::trim).unwrap_or("").is_empty() {
+        return Ok(None);
+    }
+    let owner: Option<String> = match (input.origin, input.creator_kind) {
+        ("user", "user") | ("agent", "user") => input.created_by.map(str::to_string),
+        ("agent", "session") => {
+            let Some(mut id) = input.parent_session_id.map(str::to_string) else {
+                return Ok(None);
+            };
+            let mut seen = std::collections::HashSet::new();
+            for _ in 0..USER_INSTRUCTIONS_MAX_ANCESTRY_HOPS {
+                if !seen.insert(id.clone()) {
+                    return Ok(None);
+                }
+                let Some(parent) = crate::session::get(db, &id).await? else {
+                    return Ok(None);
+                };
+                if parent.creator_kind == "user" || parent.origin == "user" {
+                    if parent.policy_restricted
+                        || parent.class != "interactive"
+                        || parent.managed_by.is_some()
+                    {
+                        return Ok(None);
+                    }
+                    return Ok(parent.created_by.filter(|owner| !owner.trim().is_empty()));
+                }
+                if parent.origin != "agent" || parent.creator_kind != "session" {
+                    return Ok(None);
+                }
+                match parent.parent_session_id {
+                    Some(next) => id = next,
+                    None => return Ok(None),
+                }
+            }
+            None
+        }
+        _ => None,
+    };
+    Ok(owner.filter(|owner| !owner.trim().is_empty()))
+}
+
+async fn read_eligible_instructions(
+    db: &Db,
+    input: &SessionEligibility<'_>,
+) -> Result<Option<String>> {
+    let Some(owner) = eligible_instructions_owner(db, input).await? else {
+        return Ok(None);
+    };
+    let record = user_instructions(db, &owner).await?;
+    Ok((!record.instructions.is_empty()).then_some(record.instructions))
+}
+
+/// The live personal instructions a stored session is eligible to receive, or
+/// `None` when it is not eligible (or its owner has none set).
+pub async fn eligible_user_instructions_for_session(
+    db: &Db,
+    session: &crate::session::Session,
+) -> Result<Option<String>> {
+    eligible_user_instructions_with_policy(db, session, session.policy_restricted, &session.class)
+        .await
+}
+
+/// The live personal instructions a stored session is eligible to receive,
+/// evaluated against a policy transition's target stamps (a provider handoff):
+/// the session's ancestry still decides whose instructions apply, while
+/// `restricted` and `class` come from the policy being applied rather than the
+/// row — so handing off into a restricted or automation profile omits them.
+pub async fn eligible_user_instructions_with_policy(
+    db: &Db,
+    session: &crate::session::Session,
+    restricted: bool,
+    class: &str,
+) -> Result<Option<String>> {
+    read_eligible_instructions(
+        db,
+        &SessionEligibility {
+            origin: &session.origin,
+            class,
+            restricted,
+            managed_by: session.managed_by.as_deref(),
+            creator_kind: &session.creator_kind,
+            created_by: session.created_by.as_deref(),
+            parent_session_id: session.parent_session_id.as_deref(),
+        },
+    )
+    .await
+}
+
+/// The live personal instructions a session being launched is eligible to
+/// receive, or `None`. Launch-time policy fields stand in for the row that does
+/// not exist yet; a warm (`managed_by`) session is never created through this
+/// path.
+pub async fn eligible_user_instructions_for_launch(
+    db: &Db,
+    origin: &str,
+    class: &str,
+    restricted: bool,
+    creator_kind: &str,
+    created_by: Option<&str>,
+    parent_session_id: Option<&str>,
+) -> Result<Option<String>> {
+    read_eligible_instructions(
+        db,
+        &SessionEligibility {
+            origin,
+            class,
+            restricted,
+            managed_by: None,
+            creator_kind,
+            created_by,
+            parent_session_id,
+        },
+    )
+    .await
+}
+
 /// Remove an approved user without allowing the deployment to lose its last
 /// administrator. Returns whether a row was removed.
 pub async fn remove_user(db: &Db, username: &str) -> Result<bool> {
@@ -2640,6 +2867,475 @@ mod tests {
             .await
             .unwrap();
         assert!(user_preferences(&db, "rjpower").await.unwrap().is_empty());
+    }
+
+    // ------------------------------------------------------------------
+    // Personal agent instructions — storage, then eligibility.
+    // ------------------------------------------------------------------
+
+    /// Insert a session row the way the runtime's policy layer would, then
+    /// hand back the stored row so assertions read the persisted values.
+    async fn instructions_session(
+        db: &Db,
+        id: &str,
+        origin: &str,
+        class: &str,
+        created_by: Option<&str>,
+    ) -> crate::session::Session {
+        let branch =
+            weaver_core::branch::upsert(db, "/user-instructions", &format!("weaver/{id}"), id)
+                .await
+                .unwrap();
+        crate::session::insert(
+            db,
+            &crate::session::NewSession {
+                id: id.to_string(),
+                branch_id: branch.id,
+                work_dir: format!("/worktrees/{id}"),
+                term_session: format!("term-{id}"),
+                agent_kind: "shell".to_string(),
+                model: String::new(),
+                effort: String::new(),
+                status: "running".to_string(),
+                github_repo: None,
+                parent_branch_id: None,
+                managed_by: None,
+                created_by: created_by.map(str::to_string),
+                protocol: "terminal".to_string(),
+                origin: origin.to_string(),
+                class: class.to_string(),
+                tracking_issue_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        crate::session::get(db, id).await.unwrap().unwrap()
+    }
+
+    async fn refetch(db: &Db, id: &str) -> crate::session::Session {
+        crate::session::get(db, id).await.unwrap().unwrap()
+    }
+
+    async fn update_session(db: &Db, id: &str, sql: &str, bind: Option<&str>) {
+        let statement = format!("UPDATE sessions SET {sql} WHERE id = ?");
+        let mut query = sqlx::query(&statement);
+        if let Some(value) = bind {
+            query = query.bind(value);
+        }
+        query.bind(id).execute(db).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn user_instructions_round_trip_trim_clear_and_cap() {
+        let db = connect_in_memory_with_owner("rjpower").await;
+        assert_eq!(
+            user_instructions(&db, "rjpower").await.unwrap(),
+            UserInstructionsRecord::default()
+        );
+
+        // Saved text is trimmed and stamped; reads return the stored record.
+        let saved = set_user_instructions(&db, "rjpower", "\n\n  Use bullet points.  \n")
+            .await
+            .unwrap();
+        assert_eq!(saved.instructions, "Use bullet points.");
+        assert!(saved.updated_at.is_some());
+        assert_eq!(user_instructions(&db, "rjpower").await.unwrap(), saved);
+
+        // Whitespace-only input deletes the row outright.
+        let cleared = set_user_instructions(&db, "rjpower", " \n\t ")
+            .await
+            .unwrap();
+        assert_eq!(cleared, UserInstructionsRecord::default());
+        assert_eq!(
+            user_instructions(&db, "rjpower").await.unwrap(),
+            UserInstructionsRecord::default()
+        );
+        let rows = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM user_preferences WHERE username = 'rjpower' AND key = ?",
+        )
+        .bind(USER_INSTRUCTIONS_KEY)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(rows, 0);
+
+        // The cap is enforced in UTF-8 bytes, not characters: exactly MAX bytes
+        // is accepted, one more byte (including a multi-byte character) is refused.
+        let exact = "a".repeat(weaver_core::agent::MAX_USER_INSTRUCTIONS_BYTES);
+        set_user_instructions(&db, "rjpower", &exact).await.unwrap();
+        let over = format!("{exact}!");
+        assert!(set_user_instructions(&db, "rjpower", &over).await.is_err());
+        let multibyte_over = format!(
+            "{}é",
+            "a".repeat(weaver_core::agent::MAX_USER_INSTRUCTIONS_BYTES - 1)
+        );
+        assert!(multibyte_over.len() == weaver_core::agent::MAX_USER_INSTRUCTIONS_BYTES + 1);
+        assert!(set_user_instructions(&db, "rjpower", &multibyte_over)
+            .await
+            .is_err());
+        // The refused writes left the previous value untouched.
+        assert_eq!(
+            user_instructions(&db, "rjpower")
+                .await
+                .unwrap()
+                .instructions,
+            exact
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn user_instructions_follow_the_user_delete_cascade() {
+        let db = connect_in_memory_with_owner("rjpower").await;
+        add_user(&db, "alice", None, None, None, UserRole::User)
+            .await
+            .unwrap();
+        set_user_instructions(&db, "alice", "Alice's preferences.")
+            .await
+            .unwrap();
+        assert_eq!(
+            user_instructions(&db, "alice").await.unwrap().instructions,
+            "Alice's preferences."
+        );
+        assert!(remove_user(&db, "alice").await.unwrap());
+        assert_eq!(
+            user_instructions(&db, "alice").await.unwrap(),
+            UserInstructionsRecord::default()
+        );
+    }
+
+    /// Every row of the eligibility matrix, plus the ancestry edges the
+    /// matrix summarizes: multi-hop delegation, a child of a chat/automation
+    /// trigger, restricted profiles, automation class, warm sessions, and
+    /// missing or cyclic parents.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn user_instructions_eligibility_matrix() {
+        let db = connect_in_memory_with_owner("rjpower").await;
+        set_user_instructions(&db, "rjpower", "Personal preferences.")
+            .await
+            .unwrap();
+        let mine = Some("Personal preferences.".to_string());
+        async fn eligible(db: &Db, session: &crate::session::Session) -> Result<Option<String>> {
+            eligible_user_instructions_for_session(db, session).await
+        }
+
+        // Row 1: a user's interactive launch receives their own instructions.
+        let root =
+            instructions_session(&db, "m-root", "user", "interactive", Some("rjpower")).await;
+        assert_eq!(eligible(&db, &root).await.unwrap(), mine);
+        assert_eq!(
+            eligible_user_instructions_for_launch(
+                &db,
+                "user",
+                "interactive",
+                false,
+                "user",
+                Some("rjpower"),
+                None,
+            )
+            .await
+            .unwrap(),
+            mine
+        );
+
+        // Row 2: a delegated child (any depth) of a user session receives
+        // the root launching user's instructions.
+        instructions_session(&db, "m-child", "agent", "interactive", Some("rjpower")).await;
+        update_session(&db, "m-child", "parent_session_id = ?", Some("m-root")).await;
+        let child = refetch(&db, "m-child").await;
+        assert_eq!(eligible(&db, &child).await.unwrap(), mine);
+        assert_eq!(
+            eligible_user_instructions_for_launch(
+                &db,
+                "agent",
+                "interactive",
+                false,
+                "session",
+                Some("rjpower"),
+                Some("m-root"),
+            )
+            .await
+            .unwrap(),
+            mine
+        );
+        instructions_session(&db, "m-grandchild", "agent", "interactive", Some("rjpower")).await;
+        update_session(
+            &db,
+            "m-grandchild",
+            "parent_session_id = ?",
+            Some("m-child"),
+        )
+        .await;
+        let grandchild = refetch(&db, "m-grandchild").await;
+        assert_eq!(eligible(&db, &grandchild).await.unwrap(), mine);
+
+        // A user explicitly launching a child from the CLI (`--parent-branch`)
+        // under another user's session owns their own subtree, including
+        // session-delegated children and grandchildren.
+        add_user(&db, "carol", None, None, None, UserRole::User)
+            .await
+            .unwrap();
+        set_user_instructions(&db, "carol", "Carol's preferences.")
+            .await
+            .unwrap();
+        let carols = Some("Carol's preferences.".to_string());
+        instructions_session(&db, "m-explicit", "agent", "interactive", Some("carol")).await;
+        update_session(&db, "m-explicit", "creator_kind = 'user'", None).await;
+        update_session(&db, "m-explicit", "parent_session_id = ?", Some("m-root")).await;
+        let explicit = refetch(&db, "m-explicit").await;
+        assert_eq!(eligible(&db, &explicit).await.unwrap(), carols);
+
+        instructions_session(
+            &db,
+            "m-explicit-child",
+            "agent",
+            "interactive",
+            Some("carol"),
+        )
+        .await;
+        update_session(
+            &db,
+            "m-explicit-child",
+            "parent_session_id = ?",
+            Some("m-explicit"),
+        )
+        .await;
+        let explicit_child = refetch(&db, "m-explicit-child").await;
+        assert_eq!(eligible(&db, &explicit_child).await.unwrap(), carols);
+
+        instructions_session(
+            &db,
+            "m-explicit-grandchild",
+            "agent",
+            "interactive",
+            Some("carol"),
+        )
+        .await;
+        update_session(
+            &db,
+            "m-explicit-grandchild",
+            "parent_session_id = ?",
+            Some("m-explicit-child"),
+        )
+        .await;
+        let explicit_grandchild = refetch(&db, "m-explicit-grandchild").await;
+        assert_eq!(eligible(&db, &explicit_grandchild).await.unwrap(), carols);
+
+        // Row 3: children and grandchildren of GitHub / Slack / automation
+        // sessions never inherit a person's instructions, even though their
+        // token storage owner can carry the primary user's name.
+        for (id, origin, creator_kind) in [
+            ("m-gh", "github", "system"),
+            ("m-slack", "slack", "system"),
+            ("m-watch", "watch", "automation"),
+        ] {
+            instructions_session(&db, id, origin, "interactive", Some("rjpower")).await;
+            update_session(&db, id, "creator_kind = ?", Some(creator_kind)).await;
+            instructions_session(
+                &db,
+                &format!("{id}-child"),
+                "agent",
+                "interactive",
+                Some("rjpower"),
+            )
+            .await;
+            update_session(
+                &db,
+                &format!("{id}-child"),
+                "parent_session_id = ?",
+                Some(id),
+            )
+            .await;
+            let child = refetch(&db, &format!("{id}-child")).await;
+            assert_eq!(
+                eligible(&db, &child).await.unwrap(),
+                None,
+                "child of a {origin} session must not receive user instructions"
+            );
+            instructions_session(
+                &db,
+                &format!("{id}-grandchild"),
+                "agent",
+                "interactive",
+                Some("rjpower"),
+            )
+            .await;
+            update_session(
+                &db,
+                &format!("{id}-grandchild"),
+                "parent_session_id = ?",
+                Some(&format!("{id}-child")),
+            )
+            .await;
+            let grandchild = refetch(&db, &format!("{id}-grandchild")).await;
+            assert_eq!(
+                eligible(&db, &grandchild).await.unwrap(),
+                None,
+                "grandchild of a {origin} session must not receive user instructions"
+            );
+        }
+
+        // Row 4: a launch on a restricted profile, at any depth.
+        instructions_session(&db, "m-restricted", "user", "interactive", Some("rjpower")).await;
+        update_session(&db, "m-restricted", "policy_restricted = 1", None).await;
+        let restricted = refetch(&db, "m-restricted").await;
+        assert_eq!(eligible(&db, &restricted).await.unwrap(), None);
+        assert_eq!(
+            eligible_user_instructions_for_launch(
+                &db,
+                "user",
+                "interactive",
+                true,
+                "user",
+                Some("rjpower"),
+                None,
+            )
+            .await
+            .unwrap(),
+            None
+        );
+        update_session(&db, "m-child", "policy_restricted = 1", None).await;
+        let restricted_child = refetch(&db, "m-child").await;
+        assert_eq!(eligible(&db, &restricted_child).await.unwrap(), None);
+        // A delegated child of a restricted root is ineligible too: the walk's
+        // terminal ancestor check carries the restricted guard.
+        instructions_session(
+            &db,
+            "m-restricted-child",
+            "agent",
+            "interactive",
+            Some("rjpower"),
+        )
+        .await;
+        update_session(
+            &db,
+            "m-restricted-child",
+            "parent_session_id = ?",
+            Some("m-restricted"),
+        )
+        .await;
+        let restricted_root_child = refetch(&db, "m-restricted-child").await;
+        assert_eq!(eligible(&db, &restricted_root_child).await.unwrap(), None);
+
+        // Row 5: automation class, whether user- or agent-origin.
+        instructions_session(&db, "m-automation", "user", "automation", Some("rjpower")).await;
+        let automation = refetch(&db, "m-automation").await;
+        assert_eq!(eligible(&db, &automation).await.unwrap(), None);
+        assert_eq!(
+            eligible_user_instructions_for_launch(
+                &db,
+                "user",
+                "automation",
+                false,
+                "user",
+                Some("rjpower"),
+                None,
+            )
+            .await
+            .unwrap(),
+            None
+        );
+
+        // Rows 6–7: the triggers themselves, and a warm watcher session.
+        let gh = instructions_session(&db, "m-gh-direct", "github", "interactive", Some("rjpower"))
+            .await;
+        assert_eq!(eligible(&db, &gh).await.unwrap(), None);
+        let slack = instructions_session(&db, "m-slack-direct", "slack", "interactive", None).await;
+        assert_eq!(eligible(&db, &slack).await.unwrap(), None);
+        instructions_session(&db, "m-warm", "user", "interactive", Some("rjpower")).await;
+        update_session(&db, "m-warm", "managed_by = 'watch-1'", None).await;
+        let warm = refetch(&db, "m-warm").await;
+        assert_eq!(eligible(&db, &warm).await.unwrap(), None);
+        // A delegated child of a warm watcher root is ineligible too: the
+        // walk's terminal ancestor check carries the managed-by guard.
+        instructions_session(&db, "m-warm-child", "agent", "interactive", Some("rjpower")).await;
+        update_session(&db, "m-warm-child", "parent_session_id = ?", Some("m-warm")).await;
+        let warm_root_child = refetch(&db, "m-warm-child").await;
+        assert_eq!(eligible(&db, &warm_root_child).await.unwrap(), None);
+
+        // An engine-created session with no creator receives nothing.
+        let anonymous = instructions_session(&db, "m-anon", "user", "interactive", None).await;
+        assert_eq!(eligible(&db, &anonymous).await.unwrap(), None);
+        let unattributed =
+            instructions_session(&db, "m-blank", "user", "interactive", Some("  ")).await;
+        assert_eq!(eligible(&db, &unattributed).await.unwrap(), None);
+
+        // A session-creator child with no recorded parent cannot be traced
+        // to a root, so it is ineligible.
+        instructions_session(&db, "m-orphan", "agent", "interactive", Some("rjpower")).await;
+        let orphan = refetch(&db, "m-orphan").await;
+        assert_eq!(orphan.parent_session_id, None);
+        assert_eq!(eligible(&db, &orphan).await.unwrap(), None);
+
+        // A corrupted parent cycle must terminate without an answer.
+        instructions_session(&db, "m-cycle-a", "agent", "interactive", Some("rjpower")).await;
+        instructions_session(&db, "m-cycle-b", "agent", "interactive", Some("rjpower")).await;
+        update_session(&db, "m-cycle-a", "parent_session_id = ?", Some("m-cycle-b")).await;
+        update_session(&db, "m-cycle-b", "parent_session_id = ?", Some("m-cycle-a")).await;
+        let cycle = refetch(&db, "m-cycle-a").await;
+        assert_eq!(eligible(&db, &cycle).await.unwrap(), None);
+
+        // A parent pointer naming nothing is ineligible, not an error.
+        instructions_session(&db, "m-ghost", "agent", "interactive", Some("rjpower")).await;
+        update_session(&db, "m-ghost", "parent_session_id = ?", Some("m-nope")).await;
+        let ghost = refetch(&db, "m-ghost").await;
+        assert_eq!(eligible(&db, &ghost).await.unwrap(), None);
+
+        // The read is live: editing the owner's instructions changes what
+        // an already-running eligible session would receive.
+        set_user_instructions(&db, "rjpower", "Updated preferences.")
+            .await
+            .unwrap();
+        assert_eq!(
+            eligible(&db, &root).await.unwrap().as_deref(),
+            Some("Updated preferences.")
+        );
+
+        // An eligible owner with no instructions set reads as empty.
+        add_user(&db, "bob", None, None, None, UserRole::User)
+            .await
+            .unwrap();
+        instructions_session(&db, "m-bob", "user", "interactive", Some("bob")).await;
+        let bob = refetch(&db, "m-bob").await;
+        assert_eq!(eligible(&db, &bob).await.unwrap(), None);
+    }
+
+    /// A policy transition re-evaluates eligibility against the target policy's
+    /// stamps: an otherwise-eligible session moving under a restricted or
+    /// automation-class target (a provider handoff) receives no user
+    /// instructions, while an unrestricted interactive target keeps them.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn user_instructions_follow_the_target_policy_stamps() {
+        let db = connect_in_memory_with_owner("rjpower").await;
+        set_user_instructions(&db, "rjpower", "Personal preferences.")
+            .await
+            .unwrap();
+        let mine = Some("Personal preferences.".to_string());
+        let root =
+            instructions_session(&db, "p-root", "user", "interactive", Some("rjpower")).await;
+        assert_eq!(
+            eligible_user_instructions_with_policy(&db, &root, false, "interactive")
+                .await
+                .unwrap(),
+            mine
+        );
+        assert_eq!(
+            eligible_user_instructions_with_policy(&db, &root, true, "interactive")
+                .await
+                .unwrap(),
+            None,
+            "a restricted target policy omits user instructions"
+        );
+        assert_eq!(
+            eligible_user_instructions_with_policy(&db, &root, false, "automation")
+                .await
+                .unwrap(),
+            None,
+            "an automation-class target policy omits user instructions"
+        );
     }
 
     #[tokio::test]

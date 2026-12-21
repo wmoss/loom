@@ -2568,6 +2568,27 @@ pub struct UserPreferencesEnvelope {
     pub preferences: Vec<UserPreferenceView>,
 }
 
+/// A user's personal agent instructions, as `preferences.instructions.get`
+/// and `preferences.instructions.set` return them. Empty `instructions` with
+/// `updated_at: None` means none are set.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct UserInstructionsView {
+    /// The stored markdown, trimmed.
+    pub instructions: String,
+    /// When the instructions were last saved.
+    pub updated_at: Option<String>,
+    /// The byte cap a set operation enforces.
+    pub max_bytes: usize,
+}
+
+/// The live personal instructions a session is eligible to receive, as
+/// `sessions.user_instructions.get` returns them. Empty when the session is
+/// not eligible or its owner has none set.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SessionUserInstructionsView {
+    pub instructions: String,
+}
+
 /// One variable in the default profile's environment, as the
 /// `settings.env.*` compatibility facade returns it and
 /// `loom_store::agent_env` stores it. Unlike [`ProfileEnvView`], the value is

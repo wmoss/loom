@@ -68,6 +68,32 @@ pub fn builtin_weaver_md() -> &'static str {
     BUILTIN_WEAVER_MD
 }
 
+/// Maximum accepted size of a user's personal instructions, in bytes — the
+/// same cap a profile's opening instructions carry.
+pub const MAX_USER_INSTRUCTIONS_BYTES: usize = 64 * 1024;
+
+/// A user's personal instructions as the prompt section injected at session
+/// start, provider handoff, and after compaction. `None` when the instructions
+/// are empty, so an unset preference adds nothing to any prompt.
+///
+/// Unlike profile opening instructions, the markdown is passed through
+/// verbatim — `{{ goal }}` and `{{ loom }}` are the user's own text, never
+/// placeholders.
+pub fn user_instructions_section(instructions: &str) -> Option<String> {
+    let instructions = instructions.trim();
+    (!instructions.is_empty()).then(|| {
+        format!(
+            "## User instructions\n\
+             \n\
+             These are the launching user's personal preferences across repositories. \
+             If they conflict with the task goal, repository `AGENTS.md`, or profile \
+             instructions, follow the more specific instructions.\n\
+             \n\
+             {instructions}"
+        )
+    })
+}
+
 /// Wrap `context` as the JSON a SessionStart hook prints to inject it into the
 /// agent's context (`hookSpecificOutput.additionalContext`). On a genuine
 /// start/resume/clear this carries the full WEAVER.md primer (the repo's own
@@ -135,5 +161,40 @@ mod tests {
         let custom = "# Our team's weaver workflow\nrun `make ci` before any PR.";
         let v: Value = serde_json::from_str(&session_primer(custom)).unwrap();
         assert_eq!(v["hookSpecificOutput"]["additionalContext"], custom);
+    }
+
+    #[test]
+    fn user_instructions_section_carries_the_precedence_framing() {
+        let section = user_instructions_section("Prefer concise PR descriptions.").unwrap();
+        assert!(
+            section.starts_with("## User instructions\n\n"),
+            "unexpected heading: {section}"
+        );
+        assert!(section.contains(
+            "These are the launching user's personal preferences across repositories. \
+             If they conflict with the task goal, repository `AGENTS.md`, or profile \
+             instructions, follow the more specific instructions."
+        ));
+        assert!(section.ends_with("Prefer concise PR descriptions."));
+    }
+
+    #[test]
+    fn user_instructions_section_trims_surrounding_whitespace() {
+        let section = user_instructions_section("\n\n  hello  \n\n").unwrap();
+        assert!(section.ends_with("hello"));
+        assert!(!section.ends_with("hello  \n"));
+    }
+
+    #[test]
+    fn empty_user_instructions_render_no_section() {
+        assert!(user_instructions_section("").is_none());
+        assert!(user_instructions_section(" \n\t \n").is_none());
+    }
+
+    #[test]
+    fn user_instructions_keep_template_markers_verbatim() {
+        let section =
+            user_instructions_section("Mention {{ goal }} and {{ loom }} literally.").unwrap();
+        assert!(section.contains("{{ goal }} and {{ loom }}"));
     }
 }

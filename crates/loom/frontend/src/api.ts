@@ -1008,6 +1008,13 @@ export const getPreferences = () => invokeOperation('preferences.get', {});
 export const patchPreferences = (changes: Record<string, string | null>) =>
   invokeOperation('preferences.patch', { changes });
 
+/** The signed-in user's personal agent instructions, empty when none are set. */
+export const getUserInstructions = () => invokeOperation('preferences.instructions.get', {});
+
+/** Replace the signed-in user's personal agent instructions; empty clears them. */
+export const setUserInstructions = (instructions: string) =>
+  invokeOperation('preferences.instructions.set', { instructions });
+
 /** The GitHub App / sign-in config (secret withheld). */
 export const getGithubConfig = () => invokeOperation('auth.github_config.get', {});
 

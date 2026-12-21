@@ -831,6 +831,31 @@ async fn handoff_session_inner(
         handoff_prompt.push_str("\n\n");
         handoff_prompt.push_str(&instructions);
     }
+    // Re-evaluate live personal instructions against the target policy's
+    // restricted/class stamps, degrading cleanly so a transient DB error
+    // cannot abort a handoff after the source is quiesced and the replacement
+    // token is staged.
+    match crate::auth::eligible_user_instructions_with_policy(
+        &st.db,
+        &session,
+        plan.restricted,
+        &plan.class,
+    )
+    .await
+    {
+        Ok(Some(instructions)) => {
+            if let Some(section) = weaver_core::agent::user_instructions_section(&instructions) {
+                handoff_prompt.push_str("\n\n");
+                handoff_prompt.push_str(&section);
+            }
+        }
+        Ok(None) => {}
+        Err(error) => tracing::warn!(
+            %error,
+            session = %session.id,
+            "failed to resolve user instructions for handoff"
+        ),
+    }
     launch.goal = Some(handoff_prompt);
     // The source may emit its final idle lifecycle edge while acknowledging
     // preflight. It is quiesced now, so fence provider replacement against this

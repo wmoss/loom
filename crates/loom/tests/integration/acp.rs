@@ -7893,3 +7893,427 @@ async fn a_load_wake_injects_no_goal_turn_and_dispatches_the_queued_prompt() {
         .await
         .unwrap();
 }
+
+// ---------------------------------------------------------------------------
+// Personal user instructions in launch, handoff, and compaction replays
+// ---------------------------------------------------------------------------
+
+/// An eligible user's launch carries their live personal instructions in the
+/// opening prompt — once, after the goal and Loom's orientation note. A
+/// restricted-profile launch and a delegated child of an unattributed
+/// (engine-created) session omit them.
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn launch_prompt_carries_user_instructions_for_eligible_sessions() {
+    let ts = TestServer::start().await;
+    weaver_core::config::apply(
+        &ts.state.db,
+        &[("acp.codex_cmd".to_string(), Some(agent_cmd()))],
+    )
+    .await
+    .unwrap();
+    // The loopback caller is the deployment's primary user; whichever ambient
+    // environment seeded it, the launch below attributes to the same user.
+    let owner = loom::auth::primary_user(&ts.state.db)
+        .await
+        .unwrap()
+        .expect("a primary user is seeded");
+    loom::auth::set_user_instructions(&ts.state.db, &owner, "Answer with bullet points.")
+        .await
+        .unwrap();
+
+    // A plain interactive launch by the signed-in loopback user is eligible.
+    let created = ts
+        .client
+        .post(
+            "/api/sessions/launch",
+            json!({ "goal": "say:instructed", "cwd": ts.cwd(),
+                    "agent": "codex", "protocol": "acp" }),
+        )
+        .await
+        .expect("eligible session creates");
+    let id = created["id"].as_str().unwrap().to_string();
+    let stored = session_mod::get(&ts.state.db, &id).await.unwrap().unwrap();
+    assert_eq!(stored.created_by.as_deref(), Some(owner.as_str()));
+    let chat = poll_chat(&ts, &id, Duration::from_secs(20), |blocks| {
+        blocks.iter().any(|b| b["kind"] == "turn_end")
+    })
+    .await;
+    let prompt = chat["blocks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["kind"] == "user_message")
+        .and_then(|b| b["payload"]["text"].as_str())
+        .expect("the opening user prompt");
+    assert!(
+        prompt.contains("## User instructions") && prompt.contains("Answer with bullet points."),
+        "the opening prompt should carry the user's live instructions: {prompt}"
+    );
+    assert_eq!(
+        prompt.matches("## User instructions").count(),
+        1,
+        "the instructions attach exactly once: {prompt}"
+    );
+    assert!(
+        prompt.find("say:instructed").unwrap() < prompt.find("## User instructions").unwrap(),
+        "the goal precedes the user instructions: {prompt}"
+    );
+
+    // A restricted profile omits them even for the same user. Restricted
+    // profiles are automation-class by policy, so model one on the stock
+    // `github_comment` shape: strict, env-cleared, prelude `none`, reviewed
+    // read rules.
+    weaver_core::config::apply(
+        &ts.state.db,
+        &[(
+            "acp.claude_cmd".to_string(),
+            Some(format!("FAKE_ACP_MODELS=claude-opus-5-5 {}", agent_cmd())),
+        )],
+    )
+    .await
+    .unwrap();
+    let mut restricted = loom::profile::get(&ts.state.db, loom::profile::DEFAULT_PROFILE)
+        .await
+        .unwrap()
+        .unwrap()
+        .as_input()
+        .unwrap();
+    restricted.name = "ui-restricted".to_string();
+    restricted.agent_kind = "claude".to_string();
+    restricted.protocol = "acp".to_string();
+    restricted.mode = "default".to_string();
+    restricted.class = "automation".to_string();
+    restricted.strict = true;
+    restricted.env_clear = true;
+    restricted.prelude = "none".to_string();
+    restricted.restricted = true;
+    restricted.allowed_tools = vec!["Read(./**)".to_string()];
+    loom::profile::upsert(&ts.state.db, &restricted)
+        .await
+        .unwrap();
+    let created = ts
+        .client
+        .post(
+            "/api/sessions/launch",
+            json!({ "goal": "say:restricted", "cwd": ts.cwd(),
+                    "profile": "ui-restricted" }),
+        )
+        .await
+        .expect("restricted profile session creates");
+    let restricted_id = created["id"].as_str().unwrap().to_string();
+    let chat = poll_chat(&ts, &restricted_id, Duration::from_secs(20), |blocks| {
+        blocks.iter().any(|b| b["kind"] == "turn_end")
+    })
+    .await;
+    let prompt = chat["blocks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["kind"] == "user_message")
+        .and_then(|b| b["payload"]["text"].as_str())
+        .expect("the restricted session's opening prompt");
+    assert!(
+        !prompt.contains("## User instructions") && !prompt.contains("bullet points"),
+        "a restricted-profile launch must omit user instructions: {prompt}"
+    );
+
+    // A delegated child of an engine-created (unattributed) session walks to a
+    // root with no creator, so it is ineligible even though its token storage
+    // owner is the primary user.
+    let parent_branch = weaver_core::branch::upsert(
+        &ts.state.db,
+        &ts.cwd(),
+        "weaver/ui-parent-unattributed",
+        "main",
+    )
+    .await
+    .unwrap();
+    session_mod::insert(
+        &ts.state.db,
+        &NewSession {
+            id: "ui-parent-unattributed".to_string(),
+            branch_id: parent_branch.id.clone(),
+            work_dir: ts.cwd(),
+            term_session: "weaver-ui-parent-unattributed".to_string(),
+            agent_kind: "claude".to_string(),
+            model: String::new(),
+            effort: String::new(),
+            status: "running".to_string(),
+            github_repo: None,
+            parent_branch_id: None,
+            managed_by: None,
+            created_by: None,
+            protocol: "acp".to_string(),
+            origin: "user".to_string(),
+            class: "interactive".to_string(),
+            tracking_issue_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    let parent_token = loom::auth::create_session_token(
+        &ts.state.db,
+        None,
+        "ui-parent-unattributed",
+        &parent_branch.id,
+    )
+    .await
+    .unwrap();
+    let created: Value = reqwest::Client::new()
+        .post(format!("http://{}/api/sessions/launch", ts.addr))
+        .bearer_auth(&parent_token)
+        .json(
+            &json!({ "goal": "say:child of engine session", "cwd": ts.cwd(),
+                       "agent": "codex", "protocol": "acp" }),
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let child_id = created["id"].as_str().unwrap().to_string();
+    let chat = poll_chat(&ts, &child_id, Duration::from_secs(20), |blocks| {
+        blocks.iter().any(|b| b["kind"] == "turn_end")
+    })
+    .await;
+    let prompt = chat["blocks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["kind"] == "user_message")
+        .and_then(|b| b["payload"]["text"].as_str())
+        .expect("the delegated child's opening prompt");
+    assert!(
+        !prompt.contains("## User instructions") && !prompt.contains("bullet points"),
+        "a child of an unattributed session must omit user instructions: {prompt}"
+    );
+}
+
+/// A provider handoff re-feeds the user's live personal instructions to the
+/// replacement provider, appended after the handoff bootstrap — observed here
+/// through an adapter that echoes every prompt verbatim. A restricted target
+/// profile is refused by handoff outright, so user instructions can never
+/// reach one through a provider swap.
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handoff_prompt_carries_user_instructions() {
+    let ts = TestServer::start().await;
+    let owner = loom::auth::primary_user(&ts.state.db)
+        .await
+        .unwrap()
+        .expect("a primary user is seeded");
+    loom::auth::set_user_instructions(&ts.state.db, &owner, "Keep replies terse.")
+        .await
+        .unwrap();
+    seed_acp_agent(&ts, "fake-a").await;
+    // The replacement echoes every prompt it receives, so the journal records
+    // the exact handoff bootstrap text.
+    seed_acp_agent_with_launch(
+        &ts,
+        "fake-b",
+        format!("FAKE_ACP_ECHO_PROMPT=1 {}", agent_cmd()),
+    )
+    .await;
+
+    let created = rest_create(&ts, "fake-a", "say:before instructions").await;
+    let id = created["id"].as_str().unwrap().to_string();
+    poll_chat(&ts, &id, Duration::from_secs(15), |blocks| {
+        blocks.iter().any(|b| b["kind"] == "turn_end")
+    })
+    .await;
+
+    // A restricted target profile cannot be applied by handoff at all — the
+    // eligibility guard never gets the chance to be the last line of defense.
+    // (Restricted profiles are automation-class Claude profiles by policy.)
+    let mut restricted = loom::profile::get(&ts.state.db, loom::profile::DEFAULT_PROFILE)
+        .await
+        .unwrap()
+        .unwrap()
+        .as_input()
+        .unwrap();
+    restricted.name = "ui-handoff-restricted".to_string();
+    restricted.agent_kind = "claude".to_string();
+    restricted.protocol = "acp".to_string();
+    restricted.mode = "default".to_string();
+    restricted.class = "automation".to_string();
+    restricted.strict = true;
+    restricted.env_clear = true;
+    restricted.prelude = "none".to_string();
+    restricted.restricted = true;
+    restricted.allowed_tools = vec!["Read(./**)".to_string()];
+    loom::profile::upsert(&ts.state.db, &restricted)
+        .await
+        .unwrap();
+    let refused = ts
+        .client
+        .post(
+            "/api/sessions/handoff/resolve",
+            json!({
+                "selection": { "profile": "ui-handoff-restricted", "overrides": {} },
+                "session": id
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(refused["valid"], false, "{refused}");
+    assert!(
+        refused["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|error| error
+                .as_str()
+                .unwrap_or("")
+                .contains("restricted profiles cannot be applied by handoff")),
+        "a restricted target must be refused: {refused}"
+    );
+
+    // Update instructions after launch so the handoff assertion proves a live
+    // read rather than a launch-time snapshot.
+    loom::auth::set_user_instructions(&ts.state.db, &owner, "Keep replies terse and live.")
+        .await
+        .unwrap();
+
+    let handed = ts
+        .client
+        .post(
+            "/api/sessions/handoff",
+            json!({ "agent": "fake-b", "session": id }),
+        )
+        .await
+        .expect("handoff to the echoing replacement succeeds");
+    assert!(handed["agent_kind"] == "fake-b", "{handed}");
+
+    let chat = poll_chat(&ts, &id, Duration::from_secs(15), |blocks| {
+        blocks.iter().any(|b| {
+            b["kind"] == "agent_message"
+                && b["payload"]["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("## User instructions"))
+        })
+    })
+    .await;
+    let echoed = chat["blocks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| {
+            b["kind"] == "agent_message"
+                && b["payload"]["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("You are taking over"))
+        })
+        .and_then(|b| b["payload"]["text"].as_str())
+        .expect("the replacement echoed its handoff bootstrap");
+    assert!(
+        echoed.contains("## User instructions") && echoed.contains("Keep replies terse and live."),
+        "the handoff bootstrap should carry the user's live instructions: {echoed}"
+    );
+    assert!(
+        echoed.find("You are taking over").unwrap() < echoed.find("## User instructions").unwrap(),
+        "the instructions trail the handoff bootstrap prose: {echoed}"
+    );
+}
+
+/// Drives the real `loom hook --event session-start` binary against a live
+/// server — the shared hook command invoked by Claude Code, Codex's
+/// `CODEX_CONFIG` SessionStart hook, and Opencode's `loom-reorientation` plugin
+/// on compaction — verifying that `compact` delivers the user's live
+/// instructions while `startup` does not duplicate them.
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compaction_reorientation_path_delivers_user_instructions() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let ts = TestServer::start().await;
+    let owner = loom::auth::primary_user(&ts.state.db)
+        .await
+        .unwrap()
+        .expect("a primary user is seeded");
+    loom::auth::set_user_instructions(&ts.state.db, &owner, "Prefer bullet lists.")
+        .await
+        .unwrap();
+    let branch =
+        weaver_core::branch::upsert(&ts.state.db, &ts.cwd(), "weaver/ui-compact-hook", "main")
+            .await
+            .unwrap();
+    session_mod::insert(
+        &ts.state.db,
+        &NewSession {
+            id: "ui-compact-hook".to_string(),
+            branch_id: branch.id.clone(),
+            work_dir: ts.cwd(),
+            term_session: "weaver-ui-compact-hook".to_string(),
+            agent_kind: "claude".to_string(),
+            model: String::new(),
+            effort: String::new(),
+            status: "running".to_string(),
+            github_repo: None,
+            parent_branch_id: None,
+            managed_by: None,
+            created_by: Some(owner.clone()),
+            protocol: "terminal".to_string(),
+            origin: "user".to_string(),
+            class: "interactive".to_string(),
+            tracking_issue_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    let token =
+        loom::auth::create_session_token(&ts.state.db, Some(&owner), "ui-compact-hook", &branch.id)
+            .await
+            .unwrap();
+
+    let run_hook = |source: &str| {
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_loom"))
+            .args(["hook", "--event", "session-start"])
+            .env("WEAVER_API", format!("http://{}", ts.addr))
+            .env("WEAVER_BRANCH", &branch.id)
+            .env("LOOM_TOKEN", &token)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("failed to spawn weaver");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(
+                format!(r#"{{"hook_event_name":"SessionStart","source":"{source}"}}"#).as_bytes(),
+            )
+            .unwrap();
+        let out = child.wait_with_output().expect("weaver did not exit");
+        assert!(
+            out.status.success(),
+            "the hook must never fail the agent: {} / {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    let compact = run_hook("compact");
+    assert!(
+        compact.contains("Context was just compacted"),
+        "the compact replay re-orients: {compact}"
+    );
+    assert!(
+        compact.contains("## User instructions") && compact.contains("Prefer bullet lists."),
+        "the compact replay carries the user's live instructions: {compact}"
+    );
+
+    let startup = run_hook("startup");
+    assert!(
+        startup.contains("detached Loom session"),
+        "startup replays the full primer: {startup}"
+    );
+    assert!(
+        !startup.contains("## User instructions") && !startup.contains("Prefer bullet lists."),
+        "startup must not duplicate the user instructions: {startup}"
+    );
+}

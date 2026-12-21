@@ -41,5 +41,6 @@ mod shell;
 mod suspend;
 mod terminal;
 mod typed_client;
+mod user_instructions;
 mod watches;
 mod webhook;

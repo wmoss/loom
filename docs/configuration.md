@@ -7,10 +7,16 @@ should apply:
 
 | Owner | Configure in | Use for |
 |---|---|---|
-| User | **Settings → Account** and **Preferences** | Personal sign-in, password, API tokens, optional interactive-session GitHub PAT, and terminal appearance |
-| Session profile | **Settings → Agents & profiles** or a deployment manifest | Agent/model policy, instructions, GitHub repository allowlists, shared environment, and write-only session secrets |
+| User | **Settings → Account**, **Preferences**, and **Instructions** | Personal sign-in, password, API tokens, optional interactive-session GitHub PAT, terminal appearance, and personal agent instructions injected into your interactive sessions across repositories and profiles |
+| Session profile | **Settings → Agents & profiles** or a deployment manifest | Agent/model policy, opening instructions, GitHub repository allowlists, shared environment, and write-only session secrets |
 | Deployment | The **Administration** settings; deployment IaC for the production source | Approved users and roles, GitHub organization admission, the Loom GitHub App, Slack App, federations, runtime policy, and machine-wide credentials or files |
 | Repository | `WEAVER.md` and `AGENTS.md` | Repository workflow instructions |
+
+A user's **Instructions** (under **Settings → Personal**) are their own markdown,
+injected into their interactive sessions and delegated children at launch and
+on provider handoff, and — for Claude, Codex, and Opencode — after context
+compaction (Claude and Codex also after `/clear`). They never reach GitHub,
+Slack, automation, or restricted-profile sessions.
 
 The Administration section is visible only to admins. Users can launch and
 operate sessions, repositories, reviews, per-session shells, and shared layout;

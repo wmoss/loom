@@ -27,7 +27,8 @@ use weaver_api::{
     ResumptionCueView, SendReq, SessionArchiveResult, SessionChatView, SessionCreatorFilter,
     SessionFilesView, SessionIdeInfoView, SessionInterruptResult, SessionModeResult,
     SessionPreviewResult, SessionSearchAttention, SessionSearchStatus, SessionSendResult,
-    SessionSummaryView, SessionSuspendResult, SessionUrlView, SessionView,
+    SessionSummaryView, SessionSuspendResult, SessionUrlView, SessionUserInstructionsView,
+    SessionView,
 };
 use weaver_core::branch as branch_mod;
 use weaver_core::branch::{Branch, TitleProvenance, TitleUpdate};
@@ -1354,6 +1355,7 @@ pub(super) fn bound_operations() -> Vec<Bound> {
         register::<ops::prompt::defer::Op, _, _>(op_prompt_defer),
         register::<ops::resumption_cue::get::Op, _, _>(op_resumption_cue_get),
         register::<ops::resumption_cue::ensure::Op, _, _>(op_resumption_cue_ensure),
+        register::<ops::user_instructions::Op, _, _>(op_user_instructions),
         register::<ops::permissions::answer::Op, _, _>(op_permissions_answer),
         register::<ops::title::regenerate::Op, _, _>(op_title_regenerate),
         register::<ops::title::generation::set::Op, _, _>(op_title_generation_set),
@@ -2858,6 +2860,23 @@ async fn op_resumption_cue_ensure(
     let st = &context.state;
     let (session, branch) = require_session(&st.db, &input.session).await?;
     Ok(crate::metadata_assist::ensure_cue(&st.db, &st.acp, &session, &branch, input.force).await?)
+}
+
+/// `sessions.user_instructions.get` — the live personal instructions this
+/// session is eligible to receive, read from storage on every call so a
+/// compaction or `/clear` replay picks up edits made after launch. Ineligible
+/// sessions read as empty rather than an error: the hook treats "none" as a
+/// no-op.
+async fn op_user_instructions(
+    context: OperationContext,
+    input: ops::user_instructions::Input,
+) -> ApiResult<SessionUserInstructionsView> {
+    let st = &context.state;
+    let (session, _) = require_session(&st.db, &input.session).await?;
+    let instructions = crate::auth::eligible_user_instructions_for_session(&st.db, &session)
+        .await?
+        .unwrap_or_default();
+    Ok(SessionUserInstructionsView { instructions })
 }
 
 async fn op_permissions_answer(

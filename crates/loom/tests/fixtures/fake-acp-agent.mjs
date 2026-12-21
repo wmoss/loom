@@ -43,6 +43,10 @@
 //   poison               make this adapter reject this and every later prompt;
 //                        only a process restart clears the failure
 //
+// Independently of the script, `FAKE_ACP_ECHO_PROMPT=1` streams every received
+// prompt back verbatim as an agent chunk, for asserting on prompt text the
+// journal does not store verbatim (the handoff bootstrap).
+//
 // The turn ends with stop reason `end_turn`, or `cancelled` if a `session/cancel`
 // arrived (or a pending permission was answered `cancelled`) while it ran.
 // `FAKE_ACP_CANCEL_NOTICE=1` additionally emits the presentation-only
@@ -72,6 +76,10 @@ const summaryOutput =
   process.env.FAKE_ACP_SUMMARY_OUTPUT_B64 === undefined
     ? undefined
     : Buffer.from(process.env.FAKE_ACP_SUMMARY_OUTPUT_B64, "base64").toString("utf8");
+// `FAKE_ACP_ECHO_PROMPT=1`: stream the full received prompt back as an agent
+// chunk, verbatim — used to observe prompt text the journal does not store
+// verbatim (e.g. the handoff bootstrap).
+const echoPrompt = process.env.FAKE_ACP_ECHO_PROMPT === "1";
 let promptActive = false;
 const steeringQueue = [];
 let promptEpoch = 0;
@@ -501,14 +509,18 @@ async function handlePrompt(id, params) {
   cancelled = false;
   promptActive = true;
   promptResources = (params.prompt || []).filter((b) => b.type === "resource_link");
+  const fullPrompt = (params.prompt || []).map((b) => b.text || "").join("");
+  if (echoPrompt && fullPrompt.length > 0) {
+    notify({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: fullPrompt },
+    });
+  }
   // The script is the prompt's first paragraph only. A real launch prompt
   // appends orientation prose (the entrance note, which echoes the session
   // title — i.e. the script itself) after a blank line; parsing past it would
   // run the scripted tokens twice.
-  const text = (params.prompt || [])
-    .map((b) => b.text || "")
-    .join("")
-    .split("\n\n")[0];
+  const text = fullPrompt.split("\n\n")[0];
   if (text === "poison") poisoned = true;
   if (poisoned) {
     if (id !== null) {

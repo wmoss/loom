@@ -995,16 +995,33 @@ async fn create_inner(
     // clean text the user typed; the scratch and tracking notes ride on the
     // launch prompt (goal.txt) only, so they reach the agent without cluttering
     // the dashboard.
-    tracing::debug!(session = %session_id, scratch_files = scratch_names.len(), "wrote initial scratch files");
     // Goal, scratch, and tracking context ride in as the positional prompt that
-    // seeds the session's first turn.
+    // seeds the session's first turn. The launching user's live personal
+    // instructions ride with them when this launch is eligible (an interactive,
+    // non-restricted user session or delegated child).
+    tracing::debug!(session = %session_id, scratch_files = scratch_names.len(), "wrote initial scratch files");
     let goal_file = {
         let scratch = scratch_note(&scratch_names);
         let entrance = entrance_note(tracking_issue);
+        let user_instructions = crate::auth::eligible_user_instructions_for_launch(
+            &st.db,
+            origin,
+            &class,
+            launch_profile.restricted,
+            &launch_policy.creator_kind,
+            created_by.as_deref(),
+            launch_policy.parent_session_id.as_deref(),
+        )
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "failed to resolve user instructions for launch");
+            None
+        });
         let launch_prompt = build_launch_prompt(
             &goal,
             &launch_profile.prelude,
             &launch_profile.instructions,
+            user_instructions.as_deref(),
             &entrance,
             scratch.as_deref(),
         );
@@ -1318,10 +1335,17 @@ fn entrance_note(tracking_issue: Option<i64>) -> String {
 /// wherever the profile wants them instead. Referencing a placeholder drops
 /// its default position; whichever one is left unreferenced keeps its
 /// default position, so neither is ever silently lost.
+///
+/// The launching user's personal instructions ride after the profile's and
+/// before any scratch note, verbatim — their `{{ goal }}` is the user's own
+/// text, never a placeholder. They only attach to a prompt that already has
+/// a part, so a goal-less launch on a bare profile does not fire an
+/// unprompted first turn of preferences alone.
 fn build_launch_prompt(
     goal: &str,
     prelude: &str,
     instructions: &str,
+    user_instructions: Option<&str>,
     entrance: &str,
     scratch: Option<&str>,
 ) -> String {
@@ -1353,6 +1377,13 @@ fn build_launch_prompt(
             }
         }
         if let Some(section) = profile_instructions_section(instructions) {
+            parts.push(section);
+        }
+    }
+    if !parts.is_empty() {
+        if let Some(section) =
+            user_instructions.and_then(weaver_core::agent::user_instructions_section)
+        {
             parts.push(section);
         }
     }
@@ -1655,9 +1686,12 @@ mod tests {
     fn restricted_prelude_delivers_the_caller_goal_without_weaver_orientation() {
         let goal = "Rewrite only the issue body.\nBody hash: abc123";
         let entrance = "weaver session metadata";
-        assert_eq!(build_launch_prompt(goal, "none", "", entrance, None), goal);
         assert_eq!(
-            build_launch_prompt(goal, "weaver", "", entrance, None),
+            build_launch_prompt(goal, "none", "", None, entrance, None),
+            goal
+        );
+        assert_eq!(
+            build_launch_prompt(goal, "weaver", "", None, entrance, None),
             format!("{goal}\n\n{entrance}")
         );
     }
@@ -1666,7 +1700,14 @@ mod tests {
     fn placeholders_are_replaced_with_the_goal_and_loom_orientation() {
         let instructions = "{{ loom }}\n\nHandle this ticket: {{ goal }}";
         assert_eq!(
-            build_launch_prompt("Fix bug X", "weaver", instructions, "Loom context.", None),
+            build_launch_prompt(
+                "Fix bug X",
+                "weaver",
+                instructions,
+                None,
+                "Loom context.",
+                None
+            ),
             "Loom context.\n\nHandle this ticket: Fix bug X"
         );
     }
@@ -1675,12 +1716,103 @@ mod tests {
     fn defaults_apply_when_neither_placeholder_is_set() {
         let instructions = "Use the organization workflow.";
         assert_eq!(
-            build_launch_prompt("do the work", "none", instructions, "unused", None),
+            build_launch_prompt("do the work", "none", instructions, None, "unused", None),
             "do the work\n\n## Profile instructions\n\nUse the organization workflow."
         );
         assert_eq!(
-            build_launch_prompt("do the work", "weaver", instructions, "Weaver context.", None),
+            build_launch_prompt("do the work", "weaver", instructions, None, "Weaver context.", None),
             "do the work\n\nWeaver context.\n\n## Profile instructions\n\nUse the organization workflow."
         );
+    }
+
+    /// The user's personal instructions follow the profile's and precede the
+    /// scratch note, in both the default and the placeholder arrangement.
+    #[test]
+    fn user_instructions_follow_profile_instructions_and_precede_scratch() {
+        let section = weaver_core::agent::user_instructions_section("Prefer bullet lists.")
+            .unwrap()
+            .trim()
+            .to_string();
+        let prompt = build_launch_prompt(
+            "do the work",
+            "weaver",
+            "Use the organization workflow.",
+            Some("Prefer bullet lists."),
+            "Weaver context.",
+            Some("Scratch: notes.md is attached."),
+        );
+        let expected = format!(
+            "do the work\n\nWeaver context.\n\n## Profile instructions\n\nUse the organization \
+             workflow.\n\n{section}\n\nScratch: notes.md is attached."
+        );
+        assert_eq!(prompt, expected);
+
+        // Placeholder-arranged profile instructions keep the same trailing
+        // position for the user's own section.
+        let placeholder = build_launch_prompt(
+            "Fix bug X",
+            "weaver",
+            "{{ loom }}\n\nHandle: {{ goal }}",
+            Some("Prefer bullet lists."),
+            "Loom context.",
+            None,
+        );
+        let expected = format!("Loom context.\n\nHandle: Fix bug X\n\n{section}");
+        assert_eq!(placeholder, expected);
+    }
+
+    /// A literal `{{ goal }}` in the user's own markdown is their text, not a
+    /// placeholder: the profile's placeholders still render, the user's stay
+    /// verbatim.
+    #[test]
+    fn user_instructions_keep_template_markers_verbatim() {
+        let prompt = build_launch_prompt(
+            "Fix bug X",
+            "none",
+            "",
+            Some("Mention {{ goal }} and {{ loom }} literally."),
+            "unused",
+            None,
+        );
+        assert!(
+            prompt.contains("Mention {{ goal }} and {{ loom }} literally."),
+            "user instructions must not be interpolated: {prompt}"
+        );
+    }
+
+    /// A goal-less launch on a bare profile must not fire an unprompted first
+    /// turn carrying only the user's preferences — the guard the design calls
+    /// out for blank interactive launches.
+    #[test]
+    fn goalless_bare_launch_omits_user_instructions() {
+        for prelude in ["none", "weaver"] {
+            assert_eq!(
+                build_launch_prompt(
+                    "",
+                    prelude,
+                    "",
+                    Some("Prefer bullet lists."),
+                    "orientation",
+                    None
+                ),
+                "",
+                "a bare launch must not fire a turn of preferences alone (prelude {prelude})"
+            );
+        }
+        // An empty or whitespace-only preference adds nothing either.
+        assert_eq!(
+            build_launch_prompt("work", "none", "", Some("  \n\t "), "unused", None),
+            "work"
+        );
+        // Once any real part exists, the section attaches.
+        assert!(build_launch_prompt(
+            "",
+            "none",
+            "Use the org workflow.",
+            Some("Prefer bullets."),
+            "unused",
+            None
+        )
+        .contains("## User instructions"));
     }
 }

@@ -14,6 +14,7 @@ import ProfilesPanel from '../components/ProfilesPanel.vue';
 import McpPanel from '../components/McpPanel.vue';
 import CustomAgentsPanel from '../components/CustomAgentsPanel.vue';
 import AppearancePanel from '../components/AppearancePanel.vue';
+import UserInstructionsPanel from '../components/UserInstructionsPanel.vue';
 import SettingFieldRow from '../components/SettingFieldRow.vue';
 import UsersPanel from '../components/UsersPanel.vue';
 import { me } from '../auth';
@@ -24,6 +25,7 @@ const router = useRouter();
 type Category =
   | 'account'
   | 'preferences'
+  | 'instructions'
   | 'diagnostics'
   | 'people'
   | 'agents'
@@ -52,6 +54,13 @@ const categories: CategoryItem[] = [
     id: 'preferences',
     label: 'Preferences',
     summary: 'Your terminal appearance, with deployment defaults available at any time.',
+    scope: 'personal',
+  },
+  {
+    id: 'instructions',
+    label: 'Instructions',
+    summary:
+      'Personal markdown instructions injected into your interactive sessions at start, handoff, and after compaction.',
     scope: 'personal',
   },
   {
@@ -396,6 +405,7 @@ onMounted(() => {
             <TokensPanel v-if="me.authorization_kind === 'manual'" />
           </template>
           <AppearancePanel v-if="category === 'preferences'" />
+          <UserInstructionsPanel v-if="category === 'instructions'" />
           <UsersPanel v-if="category === 'people'" />
           <GithubConnectionPanel v-if="category === 'integrations'" />
           <SlackPanel v-if="category === 'integrations'" />

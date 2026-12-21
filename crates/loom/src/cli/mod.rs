@@ -114,6 +114,8 @@ pub fn bindings() -> Vec<CliBinding> {
         bind::<permissions::requests::create::Op>(),
         bind::<permissions::requests::deny::Op>(),
         bind::<permissions::requests::list::Op>(),
+        bind::<preferences::instructions::get::Op>(),
+        bind::<preferences::instructions::set::Op>(),
         bind::<profiles::clone::Op>(),
         bind::<profiles::create::Op>(),
         bind::<profiles::delete::Op>(),

@@ -1,7 +1,9 @@
 use serde_json::{json, Value};
 use weaver_api::operations::preferences as preferences_operations;
 use weaver_api::operations::settings as settings_operations;
-use weaver_api::{SettingsEnvelope, UserPreferenceView, UserPreferencesEnvelope};
+use weaver_api::{
+    SettingsEnvelope, UserInstructionsView, UserPreferenceView, UserPreferencesEnvelope,
+};
 
 use crate::auth;
 use crate::config;
@@ -219,6 +221,52 @@ async fn patch_preferences_operation(
     preferences_envelope(db, username).await
 }
 
+// ---------------------------------------------------------------------------
+// Personal agent instructions — `preferences.instructions.*`. Served from the
+// same `user_preferences` table as the scalar keys above, but through their
+// own operations: the markdown is neither a deployment-defaulted setting nor
+// part of the patch allowlist.
+// ---------------------------------------------------------------------------
+
+fn user_instructions_view(record: &auth::UserInstructionsRecord) -> UserInstructionsView {
+    UserInstructionsView {
+        instructions: record.instructions.clone(),
+        updated_at: record.updated_at.clone(),
+        max_bytes: weaver_core::agent::MAX_USER_INSTRUCTIONS_BYTES,
+    }
+}
+
+/// `preferences.instructions.get` — the caller's stored markdown, or the
+/// empty view when none is set.
+async fn get_user_instructions_operation(
+    context: OperationContext,
+    _input: preferences_operations::instructions::get::Input,
+) -> ApiResult<UserInstructionsView> {
+    let record = auth::user_instructions(&context.state.db, &context.principal.username).await?;
+    Ok(user_instructions_view(&record))
+}
+
+/// `preferences.instructions.set`. Over-length input is refused with a 400,
+/// empty markdown clears the stored row, and storage errors surface as 500.
+async fn set_user_instructions_operation(
+    context: OperationContext,
+    input: preferences_operations::instructions::set::Input,
+) -> ApiResult<UserInstructionsView> {
+    if input.instructions.len() > weaver_core::agent::MAX_USER_INSTRUCTIONS_BYTES {
+        return Err(AppError::bad_request(format!(
+            "instructions exceed the {} byte cap",
+            weaver_core::agent::MAX_USER_INSTRUCTIONS_BYTES
+        )));
+    }
+    let record = auth::set_user_instructions(
+        &context.state.db,
+        &context.principal.username,
+        &input.instructions,
+    )
+    .await?;
+    Ok(user_instructions_view(&record))
+}
+
 fn change_for<'a>(changes: &'a [config::Change], key: &str) -> Option<&'a Option<String>> {
     changes
         .iter()
@@ -292,6 +340,12 @@ pub(super) fn bound_operations() -> Vec<Bound> {
         ),
         register::<preferences_operations::get::Op, _, _>(get_preferences_operation),
         register::<preferences_operations::patch::Op, _, _>(patch_preferences_operation),
+        register::<preferences_operations::instructions::get::Op, _, _>(
+            get_user_instructions_operation,
+        ),
+        register::<preferences_operations::instructions::set::Op, _, _>(
+            set_user_instructions_operation,
+        ),
     ]
 }
 
