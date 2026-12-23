@@ -216,9 +216,7 @@ const composerVisible = computed(
   () => canSend(props.session) && (state.value === 'ready' || state.value === 'empty'),
 );
 
-// Touch devices have no Shift key, so composerEnterSubmits flips the policy
-// there: plain return inserts a newline (the default we leave untouched), and
-// the Send button — or Ctrl+Enter — submits. Desktop keeps Enter-to-send.
+// Enter policy: see composerEnter.
 const coarsePointer = useCoarsePointer();
 function onComposerKeydown(e: KeyboardEvent) {
   if (composerEnterSubmits(e, coarsePointer.value)) {
@@ -802,8 +800,7 @@ const groupHasError = (g: ToolGroup) => g.items.some((it) => it.result?.is_error
     <TransitionProgressStrip :session="session" />
 
     <!-- Composer — send a new prompt straight to the agent's terminal. Enter
-         sends; Shift+Enter inserts a newline (on touch devices return inserts
-         the newline and Send submits). Hidden once the agent is gone, so
+         sends; Shift+Enter inserts a newline. Hidden once the agent is gone, so
          a torn-down session stays a read-only log. -->
     <form
       v-if="composerVisible"

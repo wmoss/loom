@@ -552,8 +552,6 @@ watch(
 // half-typed message; every later mutation re-saves it there.
 const draft = ref(restoreDraft(id.value, draftStorage()));
 const composerInput = ref<HTMLTextAreaElement | null>(null);
-// Touch-primary devices get the inverted Enter policy (see composerEnter):
-// the hint and title follow the same flip.
 const coarsePointer = useCoarsePointer();
 const sendHint = computed(() =>
   coarsePointer.value
@@ -990,9 +988,6 @@ function onComposerKeydown(e: KeyboardEvent) {
     editQueued();
     return;
   }
-  // Touch devices have no Shift key, so composerEnterSubmits flips the policy
-  // there: plain return inserts a newline (the default we leave untouched) and
-  // the Send button submits.
   if (composerEnterSubmits(e, coarsePointer.value)) {
     e.preventDefault();
     submitPrompt();

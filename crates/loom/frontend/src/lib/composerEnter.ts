@@ -25,6 +25,7 @@ export function useCoarsePointer(): Ref<boolean> {
 // Whether an Enter keydown in a message composer should submit. Desktop keeps
 // the chat convention (Enter sends, Shift+Enter breaks the line); touch-primary
 // devices invert it (return breaks the line, Ctrl+Enter or Send submits).
+// False leaves the keydown to the browser, which inserts the newline.
 export function composerEnterSubmits(
   event: Pick<KeyboardEvent, 'key' | 'shiftKey' | 'ctrlKey' | 'metaKey'>,
   coarsePointer: boolean,
