@@ -50,8 +50,8 @@ export type ThreadPlacement =
   | {
       kind: 'bottom_outdated';
     } /** The thread belongs to another scope's snapshot and this narrower view
-   *  simply does not show it — never falsely "outdated", still counted in
-   *  the scope-agnostic tray. */
+   *  does not show its lines (even when it touches the file) — never
+   *  falsely "outdated", still counted in the scope-agnostic tray. */
   | { kind: 'other_scope' };
 
 /** Step 1 of §5.1: every anchored line still renders and holds the exact
@@ -158,9 +158,10 @@ export function scopeOwnsThread(activeScope: string, threadScope: string): boole
  * 2. unique content+context relocation → placed at the match, fresh;
  * 3. the position still renders (at least `start_line`) → placed in place,
  *    stale — the words changed underneath the comment;
- * 4. unplaceable: a per-file strip when the file still renders, a bottom
- *    outdated section when it left a view that owns the thread, or omitted
- *    as `other_scope` in a narrower view that never showed it.
+ * 4. unplaceable: a per-file strip when the file still renders in a view
+ *    that owns the thread, a bottom outdated section when it left such a
+ *    view entirely, or omitted as `other_scope` in a narrower view that
+ *    never showed the thread's snapshot (even when it touches the file).
  */
 export function placeChangeAnchor(
   anchor: ChangeAnchor,
@@ -201,6 +202,13 @@ export function placeChangeAnchor(
       stale: true,
       relocated: false,
     };
+  }
+  // The anchored lines do not appear in this view at all. When the active
+  // view is a narrower scope the thread was not drafted under, they were
+  // never shown here — omit them (still counted in the scope-agnostic tray)
+  // rather than falsely parking them in a strip or the outdated section.
+  if (!scopeOwnsThread(activeScope, threadScope)) {
+    return { kind: 'other_scope' };
   }
   return { kind: 'file_strip' };
 }

@@ -149,6 +149,9 @@ const pendingReplies = computed(() =>
   ),
 );
 const hasPendingNote = computed(() => pendingWords.value.some((w) => w.kind === 'note'));
+/** The composer holds text the server has not seen yet — not pending words,
+ *  but words the person would expect a discard to clear too. */
+const hasUnsavedNote = computed(() => noteDirty.value && note.value.trim() !== '');
 
 const failedRounds = computed(() =>
   (props.review?.rounds ?? []).filter((round: ReviewRound) => round.delivery_state === 'failed'),
@@ -160,7 +163,9 @@ const canSubmit = computed(
 
 const discardMessage = computed(() => {
   const parts: string[] = [];
-  if (hasPendingNote.value) parts.push('the pending note');
+  if (hasPendingNote.value || hasUnsavedNote.value) {
+    parts.push(hasUnsavedNote.value ? 'the note with its unsaved edits' : 'the pending note');
+  }
   if (pendingComments.value.length > 0) {
     parts.push(
       `${pendingComments.value.length} pending comment${pendingComments.value.length > 1 ? 's' : ''}`,
@@ -186,10 +191,23 @@ async function submit() {
   submitting.value = true;
   trayError.value = '';
   try {
-    // Flush first: the round must freeze exactly what the reviewer typed, and
-    // the server-rendered preview must match what is actually sent.
-    const flushed = await flushNote();
-    const review = flushed ?? props.review;
+    // Flush first — and keep flushing while keystrokes landed during an
+    // earlier save — so the round freezes exactly what the reviewer typed
+    // and the server-rendered preview matches what is actually sent.
+    let review = props.review;
+    while (noteDirty.value) {
+      const flushed = await flushNote();
+      if (!flushed) {
+        // The note could not be saved: abort the submit outright. Never
+        // fall back to stale state, never submit a batch the typed words
+        // are not part of, never drop the typed words.
+        if (!trayError.value) {
+          trayError.value = 'The note could not be saved — nothing was submitted.';
+        }
+        return;
+      }
+      review = flushed;
+    }
     if (!review) return;
     const fresh = await submitReview(review.id, review.revision);
     emit('updated', fresh);
@@ -212,6 +230,10 @@ async function submit() {
   }
 }
 
+/** Discard every pending word. Runs as an InlineConfirm action, so failures
+ *  rethrow: the confirm stays open and shows the real error instead of
+ *  closing silently. A 409 still installs the latest state first — the
+ *  retry then runs against it. */
 function discard(): Promise<void> {
   const review = props.review;
   if (!review) return Promise.resolve();
@@ -223,14 +245,8 @@ function discard(): Promise<void> {
     })
     .catch((cause: unknown) => {
       const fresh = conflictReviewFrom(cause);
-      if (fresh) {
-        emit('updated', fresh);
-        trayError.value =
-          'Someone else changed this review first — the latest state is loaded; nothing was discarded.';
-      } else {
-        trayError.value =
-          cause instanceof ApiError ? cause.message : 'the pending words could not be discarded';
-      }
+      if (fresh) emit('updated', fresh);
+      throw cause instanceof Error ? cause : new Error('the pending words could not be discarded');
     });
 }
 
@@ -246,6 +262,11 @@ function retry(roundId: number) {
 
 onBeforeUnmount(() => {
   if (saveTimer !== null) clearTimeout(saveTimer);
+  // A typed note is never silently lost with the tray: a dirty composer gets
+  // one last flush as the surface unmounts. The request outlives the
+  // component; on failure the words are still recoverable from the draft
+  // the reviewer can re-open on the next visit.
+  if (noteDirty.value) void flushNote();
 });
 </script>
 

@@ -42,14 +42,21 @@ const notes = computed<NoteEntry[]>(() => {
   return entries;
 });
 
-// Resolved notes start folded; unresolved start open. Unfolding one never
-// folds another.
+// Resolved notes start folded; unresolved start open. Only *newly seen*
+// notes get that seed — a re-snapshot or refresh never resets the notes
+// the person already toggled by hand.
 const openIds = ref(new Set<number>());
+const seenIds = new Set<number>();
 watch(
   notes,
   (entries) => {
-    const next = new Set<number>();
-    for (const { thread } of entries) if (!thread.resolved) next.add(thread.id);
+    const next = new Set(openIds.value);
+    for (const { thread } of entries) {
+      if (!seenIds.has(thread.id)) {
+        seenIds.add(thread.id);
+        if (!thread.resolved) next.add(thread.id);
+      }
+    }
     openIds.value = next;
   },
   { immediate: true },

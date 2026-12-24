@@ -72,17 +72,12 @@ const replyEditEl = ref<HTMLTextAreaElement | null>(null);
 watch(
   () => props.thread.body,
   (next) => {
-    body.value = next;
+    // A fresh envelope (refresh, 409 conflict, delivery) never wipes an
+    // in-progress edit — the typed draft keeps its place until saved or
+    // cancelled by the person who typed it.
+    if (!editing.value) body.value = next;
   },
   { immediate: true },
-);
-watch(
-  () => props.review.revision,
-  () => {
-    // A fresh envelope arrived; the in-flight edit keeps its local text —
-    // only the saved state moved underneath it.
-    if (!editing.value) body.value = props.thread.body;
-  },
 );
 
 /** Run one mutation: hand the fresh envelope to the parent on success,
@@ -112,6 +107,23 @@ async function run(action: () => Promise<Review>): Promise<boolean> {
   }
 }
 
+/** Run a destructive mutation on behalf of an InlineConfirm action: the
+ *  fresh envelope still reaches the parent (on success and on conflict),
+ *  but failures rethrow so the confirm stays open and shows the real
+ *  error instead of closing silently. */
+async function runDestructive(action: () => Promise<Review>): Promise<void> {
+  busy.value = true;
+  try {
+    emit('updated', await action());
+  } catch (cause) {
+    const fresh = conflictReviewFrom(cause);
+    if (fresh) emit('updated', fresh);
+    throw cause instanceof Error ? cause : new Error('the change could not be saved');
+  } finally {
+    busy.value = false;
+  }
+}
+
 function beginEdit() {
   editing.value = true;
   body.value = props.thread.body;
@@ -123,7 +135,7 @@ function cancelEdit() {
   body.value = props.thread.body;
 }
 
-function saveBody() {
+async function saveBody(): Promise<void> {
   const next = body.value.trim();
   if (!next || busy.value) return;
   if (next === props.thread.body) {
@@ -132,17 +144,21 @@ function saveBody() {
   }
   // A body-only edit also re-accepts the anchor where it sits: the editor
   // just re-read the range, so a stale badge clears when the lines hold.
-  void run(() =>
+  // The editor only closes when the save landed — a failure or a 409 keeps
+  // it open with the typed draft standing.
+  const ok = await run(() =>
     updateReviewComment(props.review.id, props.thread.id, {
       body: next,
       expected_revision: props.review.revision,
     }),
   );
-  editing.value = false;
+  if (ok) editing.value = false;
 }
 
 async function deleteThread(): Promise<void> {
-  await run(() => deleteReviewComment(props.review.id, props.thread.id, props.review.revision));
+  await runDestructive(() =>
+    deleteReviewComment(props.review.id, props.thread.id, props.review.revision),
+  );
 }
 
 function toggleResolved() {
@@ -182,6 +198,14 @@ function beginEditReply(reply: ReviewReply) {
   requestAnimationFrame(() => replyEditEl.value?.focus());
 }
 
+// A function ref, not `ref="replyEditEl"`: a template ref inside v-for
+// collects an array, and calling .focus() on it would throw. Only the
+// edited reply renders a textarea at a time, so this sees exactly one
+// element — or null when it unmounts.
+function replyEditRef(el: unknown): void {
+  replyEditEl.value = el instanceof HTMLTextAreaElement ? el : null;
+}
+
 function saveEditReply(reply: ReviewReply) {
   const next = editReplyText.value.trim();
   if (!next || busy.value) return;
@@ -197,7 +221,7 @@ function saveEditReply(reply: ReviewReply) {
 }
 
 async function deleteReply(reply: ReviewReply): Promise<void> {
-  await run(() => deleteReviewReply(props.review.id, reply.id, props.review.revision));
+  await runDestructive(() => deleteReviewReply(props.review.id, reply.id, props.review.revision));
 }
 </script>
 
@@ -319,7 +343,7 @@ async function deleteReply(reply: ReviewReply): Promise<void> {
       </div>
       <template v-if="editingReplyId === reply.id">
         <textarea
-          ref="replyEditEl"
+          :ref="replyEditRef"
           v-model="editReplyText"
           rows="2"
           class="mt-1 w-full resize-y rounded border border-line bg-input p-1.5 text-xs text-fg outline-none focus:border-accent"

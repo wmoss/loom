@@ -1076,13 +1076,10 @@ export const REVIEW_DIFF_LAYOUT_KEY = 'review.diff_layout';
 /** The operator-level review diff layout (`review.diff_layout`). */
 export type ReviewDiffLayout = 'split' | 'unified';
 
-/** Effective preferences for the signed-in reviewer, named for the review
- *  surface (`getPreferences` above stays the generic legacy reader). */
-export const getUserPreferences = () => invokeOperation('preferences.get', {});
-
-/** Set personal overrides on the signed-in reviewer's account. */
-export const patchUserPreferences = (changes: Record<string, string | null>) =>
-  invokeOperation('preferences.patch', { changes });
+// The review surface's spellings of the two preference operations above —
+// aliases, not a second `invokeOperation` call site to drift.
+export const getUserPreferences = getPreferences;
+export const patchUserPreferences = patchPreferences;
 
 /** The persisted diff layout choice, defaulting to `split`. A failed read
  *  reads as the default so the toggle never blocks the diff. */

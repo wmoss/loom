@@ -175,6 +175,25 @@ test('step 4: an absent file in a narrower foreign scope is omitted, never "outd
   assert.equal(scopeOwnsThread('unstaged', 'commit:abc'), false);
 });
 
+test('step 4: a foreign narrower scope omits unplaceable threads even when it touches the file', () => {
+  // The file renders in the commit's own diff, but the anchored range (5–6)
+  // is not part of it: the thread was drafted against another snapshot, so
+  // it is omitted rather than parked in this scope's strip or outdated pool.
+  const view = fileView(true, undefined, lines({ 1: 'unrelated', 2: 'other' }));
+  const moved = anchor({ start_line: 5, end_line: 6 });
+  assert.deepEqual(placeChangeAnchor(moved, view, 'commit:abc123', 'all'), {
+    kind: 'other_scope',
+  });
+  assert.deepEqual(placeChangeAnchor(moved, view, 'unstaged', 'commit:abc123'), {
+    kind: 'other_scope',
+  });
+  // A view that owns the thread still gives it its per-file strip.
+  assert.deepEqual(placeChangeAnchor(moved, view, 'commit:abc123', 'commit:abc123'), {
+    kind: 'file_strip',
+  });
+  assert.deepEqual(placeChangeAnchor(moved, view, 'all', 'all'), { kind: 'file_strip' });
+});
+
 test('relocation is judged on the anchor side only', () => {
   const oldSide = anchor({ side: 'old', start_line: 1, end_line: 1, selected: ['old text'] });
   const view = fileView(true, lines({ 1: 'old text' }), lines({ 1: 'new text' }));
