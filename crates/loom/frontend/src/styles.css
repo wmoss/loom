@@ -159,6 +159,10 @@
   --diff-word-del-fg: #7c2d26;
   --diff-word-add-bg: #dde0c3;
   --diff-word-add-fg: #4c6136;
+
+  /* Row-level diff washes, quieter than the word-diff spans above. */
+  --diff-row-del-bg: #eed9d08c;
+  --diff-row-add-bg: #dde0c38c;
 }
 
 /* Terminal-first application chrome. This is a presentation layer over the
@@ -446,6 +450,11 @@
   --diff-word-del-fg: #e8b3aa;
   --diff-word-add-bg: #8fa8772e;
   --diff-word-add-fg: #c4d6ae;
+
+  /* Row-level diff washes: quieter than the word-diff spans, so a changed
+     line reads as a tint and the changed words still carry the emphasis. */
+  --diff-row-del-bg: #c76a5c14;
+  --diff-row-add-bg: #8fa87714;
 }
 
 /* The terminal workbench's dark palette: a restrained phosphor console rather
@@ -513,6 +522,10 @@
   --diff-word-del-fg: #ffb3bc;
   --diff-word-add-bg: #65d69b26;
   --diff-word-add-fg: #a8e8c8;
+
+  /* Row-level diff washes, quieter than the word-diff spans above. */
+  --diff-row-del-bg: #ff718212;
+  --diff-row-add-bg: #65d69b12;
 
   background-color: var(--canvas);
   background-image: linear-gradient(to bottom, rgb(72 213 151 / 2%) 1px, transparent 1px);
