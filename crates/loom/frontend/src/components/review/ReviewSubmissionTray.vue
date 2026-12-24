@@ -419,8 +419,10 @@ onBeforeUnmount(() => {
       role="status"
       data-testid="review-tray-unsaved-warning"
     >
-      {{ unsavedComposerCount }} open composer{{ unsavedComposerCount > 1 ? 's' : '' }} hold unsaved
-      text — a submit sends pending words only and would leave
+      {{ unsavedComposerCount }} open composer{{ unsavedComposerCount > 1 ? 's' : '' }} hold{{
+        unsavedComposerCount > 1 ? '' : 's'
+      }}
+      unsaved text — a submit sends pending words only and would leave
       {{ unsavedComposerCount > 1 ? 'them' : 'it' }} out.
     </p>
 

@@ -753,9 +753,10 @@ async fn anchor_validation_is_per_file_and_staleness_is_content_keyed() {
     assert_eq!(anchor.selected, vec!["one 5 EDITED".to_string()]);
     // The refreshed text was re-read from the current all-changes state, so
     // the comment's snapshot identity moves with it — never left on the
-    // snapshot it was originally anchored against.
+    // snapshot it was originally anchored against. The label matches what
+    // `scope_identity(All)` gives a fresh all-scope word: the empty string.
     assert_eq!(thread.scope, "all");
-    assert_eq!(thread.snapshot_label, "all changes");
+    assert_eq!(thread.snapshot_label, "");
     assert!(
         thread.subject_version.starts_with("blob:"),
         "the refresh re-derives the all-scope content identity, got {}",

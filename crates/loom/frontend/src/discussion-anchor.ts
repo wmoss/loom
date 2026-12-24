@@ -25,6 +25,15 @@ export interface TextAnchor {
 /** Chars of surrounding context captured on each side for disambiguation. */
 const CONTEXT = 32;
 
+/** The closest ancestor whose own text is one contiguous stretch of the raw
+ *  markdown — a paragraph, list item, heading, code fence, cell. The server
+ *  validates `prefix + quote + suffix` as one contiguous occurrence in the
+ *  raw revision, and blocks are separated there by markup (`\n\n`, `- `, `#`…)
+ *  that the flattened DOM text does not carry: context crossing out of this
+ *  element could never be found in the source and the anchor would be
+ *  rejected. Context therefore never leaves the quote's own block. */
+const CONTEXT_BLOCK = 'p, li, h1, h2, h3, h4, h5, h6, pre, blockquote, td, th, dd, dt, figcaption';
+
 /** Marks an element as comment-layer chrome inserted into the rendered body, not
  *  document content: anchoring skips the text inside a marked element (so a
  *  card's own echo of a quote is never matched), and the layer stamps and finds
@@ -165,6 +174,26 @@ function commonPrefix(a: string, b: string): number {
  *  an empty/collapsed selection or one outside the rendered body. The quote and
  *  context are read from the same flattened text space `locate` searches, so the
  *  anchor round-trips to an exact match on the revision it was taken from. */
+/** The flattened-text window of one node's own context block (§ CONTEXT_BLOCK):
+ *  where that block's text starts and ends in the flattened string. */
+function contextBlockWindow(
+  map: TextMap,
+  root: HTMLElement,
+  node: Node,
+): { start: number; end: number } {
+  const element = node.nodeType === Node.TEXT_NODE ? node.parentElement : (node as HTMLElement);
+  const block = element?.closest<HTMLElement>(CONTEXT_BLOCK) ?? blockContaining(root, node) ?? null;
+  if (!block || !root.contains(block)) return { start: 0, end: map.text.length };
+  let start: number | null = null;
+  let end = 0;
+  for (const span of map.spans) {
+    if (!block.contains(span.node)) continue;
+    if (start === null) start = span.start;
+    end = span.end;
+  }
+  return start === null ? { start: 0, end: map.text.length } : { start, end };
+}
+
 export function captureAnchor(root: HTMLElement, range: Range): TextAnchor | null {
   if (range.collapsed) return null;
   if (!root.contains(range.startContainer) || !root.contains(range.endContainer)) return null;
@@ -179,10 +208,15 @@ export function captureAnchor(root: HTMLElement, range: Range): TextAnchor | nul
   const start = map.text.indexOf(quote, lo);
   const s = start === -1 ? lo : start;
   const end = s + quote.length;
+  // Clip each side's context to the block that side lives in, so the
+  // recorded anchor is always one contiguous stretch of the raw markdown the
+  // server can re-derive (see CONTEXT_BLOCK).
+  const startBlock = contextBlockWindow(map, root, range.startContainer);
+  const endBlock = contextBlockWindow(map, root, range.endContainer);
   return {
     quote,
-    prefix: map.text.slice(Math.max(0, s - CONTEXT), s),
-    suffix: map.text.slice(end, end + CONTEXT),
+    prefix: map.text.slice(Math.max(startBlock.start, s - CONTEXT), s),
+    suffix: map.text.slice(end, Math.min(endBlock.end, end + CONTEXT)),
   };
 }
 

@@ -465,13 +465,15 @@ test.describe('artifacts surface', () => {
       'aria-current',
       'page',
     );
+    // Code Review and Commits live in the bounded More sheet, each opening
+    // its route-backed pane inside the warm session page.
     await primary.getByRole('button', { name: 'More' }).click();
-    await page.getByTestId('mobile-session-changes').click();
-    await expect(page).toHaveURL(`${weaver.baseUrl}/s/${session.id}/changes`);
+    await page.getByTestId('mobile-session-review').click();
+    await expect(page).toHaveURL(`${weaver.baseUrl}/s/${session.id}/review`);
     await expect(primary.getByRole('button', { name: 'More' })).toHaveClass(/text-fg/);
   });
 
-  test('Review routes keep artifacts on the warm session page', async ({
+  test('top-level routes keep artifacts on the warm session page', async ({
     page,
     weaver,
   }) => {
@@ -486,14 +488,23 @@ test.describe('artifacts surface', () => {
     await page.goto(`${weaver.baseUrl}/s/${session.id}`);
     await expect(page.locator('[data-term-tab="agent"]')).toBeVisible();
 
-    // Review opens its canonical Artifacts route without remounting the session.
-    await page.getByRole('tab', { name: 'Review' }).click();
-    await expect(page).toHaveURL(new RegExp(`/s/${session.id}/artifacts`));
-    await expect(page.locator('.markdown-body h1')).toContainText('Plan');
-    await expect(page.getByRole('link', { name: 'Changes', exact: true })).toBeVisible();
+    // Commits and Code Review are first-class tabs with canonical routes; a
+    // flip to either never remounts the session page.
+    await page.getByRole('tab', { name: 'Commits' }).click();
+    await expect(page).toHaveURL(`${weaver.baseUrl}/s/${session.id}/commits`);
+    await expect(page.getByTestId('commits-panel')).toBeVisible();
     await expect(page.getByRole('tab', { name: 'Agent' })).toBeVisible();
 
-    // Back to Agent — the warm terminal returns and the review route closes.
+    await page.getByRole('tab', { name: 'Code Review' }).click();
+    await expect(page).toHaveURL(`${weaver.baseUrl}/s/${session.id}/review`);
+    await expect(page.getByTestId('code-review-panel')).toBeVisible();
+
+    // Artifacts deep-links onto the same warm page and renders the doc.
+    await page.getByRole('tab', { name: 'Artifacts' }).click();
+    await expect(page).toHaveURL(new RegExp(`/s/${session.id}/artifacts`));
+    await expect(page.locator('.markdown-body h1')).toContainText('Plan');
+
+    // Back to Agent — the warm terminal returns and the route closes.
     await page.getByRole('tab', { name: 'Agent' }).click();
     await expect(page).toHaveURL(`${weaver.baseUrl}/s/${session.id}`);
     await expect(page.locator('[data-term-tab="agent"]')).toBeVisible();

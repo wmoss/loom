@@ -68,6 +68,7 @@ import type {
 } from '../../types';
 import DiffFileCard from './DiffFileCard.vue';
 import DiffFileRail from './DiffFileRail.vue';
+import ReviewLineComposer from './ReviewLineComposer.vue';
 import ReviewNoteHistory from './ReviewNoteHistory.vue';
 import ReviewSubmissionTray from './ReviewSubmissionTray.vue';
 import ReviewThreadCard from './ReviewThreadCard.vue';
@@ -296,18 +297,28 @@ const pendingCounts = computed<Record<string, number>>(() => {
 });
 
 // --- Open threads: pending + unresolved start open, resolved start folded --------
+// A resolved thread that reopens (an agent's reply, a peer's reopen) unfolds
+// on its own — a fresh answer must never hide inside a folded card.
 
 const openThreadIds = ref<ReadonlySet<number>>(new Set());
 const seenThreadIds = new Set<number>();
+const seenResolved = new Map<number, boolean>();
 
 function seedThreadStates(list: readonly Review[]) {
   let next: ReadonlySet<number> | null = null;
   for (const review of list) {
     for (const thread of review.threads) {
-      if (seenThreadIds.has(thread.id)) continue;
-      seenThreadIds.add(thread.id);
-      if (thread.round_id === null || !thread.resolved)
+      const wasResolved = seenResolved.get(thread.id);
+      seenResolved.set(thread.id, thread.resolved);
+      if (wasResolved === undefined) {
+        if (seenThreadIds.has(thread.id)) continue;
+        seenThreadIds.add(thread.id);
+        if (thread.round_id === null || !thread.resolved) {
+          next = setAdd(next ?? openThreadIds.value, thread.id);
+        }
+      } else if (wasResolved && !thread.resolved) {
         next = setAdd(next ?? openThreadIds.value, thread.id);
+      }
     }
   }
   if (next) openThreadIds.value = next;
@@ -325,6 +336,14 @@ const busyComposerIds = ref<ReadonlySet<string>>(new Set());
 const unsavedComposerCount = computed(
   () => composers.value.filter((composer) => composer.text.trim() !== '').length,
 );
+
+/** Composers whose file left the diff entirely (§4.2's never-lose rule): the
+ *  per-file strip cannot host them, so they render in a visible section
+ *  beside the bottom outdated section — always seen, closed, or saved. */
+const lostComposers = computed(() => {
+  const paths = new Set(effectiveFiles.value.map((file) => file.path.bytes));
+  return composers.value.filter((composer) => !paths.has(composer.pathBytes));
+});
 
 function openComposer(request: ComposerRequest) {
   composers.value = [
@@ -558,6 +577,10 @@ async function loadFullDiff(pathBytes: string) {
 
 // --- Wayfinding: every unresolved thread, in reading order --------------------------
 
+// A wayfinding jump must unfold even a delivered note the person folded by
+// hand inside the note history, so the target card exists to center on.
+const noteHistoryRef = ref<InstanceType<typeof ReviewNoteHistory> | null>(null);
+
 const waypoints = computed<ReadonlyMap<number, WaypointPlacement>>(() => {
   const map = new Map<number, WaypointPlacement>();
   for (const [pathBytes, list] of placements.value.byFile) {
@@ -586,6 +609,9 @@ async function jumpToThread(thread: ReviewThread) {
   if (thread.kind === 'change' && thread.anchor && 'path' in thread.anchor) {
     await expandAndMountFile((thread.anchor as ChangeAnchor).path.bytes);
   }
+  // An overall note folds inside the note history, not the thread set: open
+  // it there so the card below has something to scroll to and center.
+  if (thread.kind === 'overall') noteHistoryRef.value?.openNote(thread.id);
   unfoldThreads([thread.id]);
   await nextTick();
   panelEl.value
@@ -656,6 +682,9 @@ async function refresh() {
       listChangesReviews(props.id),
     ]);
     if (epoch !== refreshEpoch || scopeAtCall !== scope.value) return;
+    // A successful read clears the banner — including the no-op path below,
+    // so a refresh that changes nothing still retires a stale error.
+    error.value = '';
     if (JSON.stringify(nextReviews) !== JSON.stringify(reviews.value)) {
       reviews.value = nextReviews;
       seedThreadStates(nextReviews);
@@ -672,7 +701,6 @@ async function refresh() {
     }
     changes.value = nextChanges;
     installSnapshotEphemera(current, nextChanges);
-    error.value = '';
   } catch (cause) {
     error.value = (cause as Error).message;
   } finally {
@@ -710,6 +738,16 @@ async function loadCommits() {
     // list in place and never blocks the review.
   }
 }
+
+/** The active commit scope when the listing's first page does not include
+ *  it (an older commit deep-linked from a shared URL): the picker still
+ *  needs a visible, selected row naming the lens. */
+const unlistedCommitScope = computed(() => {
+  if (scope.value.kind !== 'commit') return null;
+  const sha = scope.value.sha;
+  if ((commitsView.value?.commits ?? []).some((commit) => commit.sha === sha)) return null;
+  return sha;
+});
 
 const baseProblem = computed(() => {
   const base = changes.value?.base;
@@ -844,13 +882,18 @@ function onTraySubmitted(fresh: Review) {
         >
           <option value="all">All changes</option>
           <option value="unstaged">Unstaged changes</option>
-          <optgroup v-if="commitsView && commitsView.commits.length" label="Commits">
+          <optgroup v-if="commitsView?.commits.length || unlistedCommitScope" label="Commits">
             <option
-              v-for="commit in commitsView.commits"
+              v-for="commit in commitsView?.commits ?? []"
               :key="commit.sha"
               :value="`commit:${commit.sha}`"
             >
               {{ commit.short_sha }} · {{ commit.subject }}
+            </option>
+            <!-- A commit scope outside the listing's first page still needs a
+                 selected, readable row — a deep link must not blank the picker. -->
+            <option v-if="unlistedCommitScope" :value="`commit:${unlistedCommitScope}`">
+              {{ unlistedCommitScope.slice(0, 8) }} · this commit
             </option>
           </optgroup>
         </select>
@@ -940,7 +983,12 @@ function onTraySubmitted(fresh: Review) {
       @scroll.passive="onScroll"
     >
       <div class="px-3 pt-2">
-        <ReviewNoteHistory :reviews="reviews" :operator="operator" @updated="replaceReview" />
+        <ReviewNoteHistory
+          ref="noteHistoryRef"
+          :reviews="reviews"
+          :operator="operator"
+          @updated="replaceReview"
+        />
       </div>
 
       <div class="flex items-start px-3 pb-3">
@@ -1005,6 +1053,42 @@ function onTraySubmitted(fresh: Review) {
               @thread-reanchor="toggleReanchor"
               @unfold="unfoldThreads"
             />
+
+            <!-- Unsaved composers whose file left the diff (§4.2): always
+                 visible beside the outdated section, never silently lost. -->
+            <section
+              v-if="lostComposers.length > 0"
+              class="mt-3 rounded border border-line p-2"
+              aria-label="Unsaved comments off the current diff"
+              data-testid="review-bottom-composers"
+            >
+              <h3
+                class="mb-1 font-mono text-2xs font-semibold uppercase tracking-[0.16em] text-faint"
+              >
+                Unsaved comments off the current diff
+              </h3>
+              <div v-for="composer in lostComposers" :key="composer.id" class="mb-1">
+                <p
+                  class="mb-1 rounded bg-attn-soft px-2 py-1 text-2xs text-attn"
+                  role="status"
+                  :data-testid="`diff-composer-lost-${composer.id}`"
+                >
+                  The file this comment was started on left the diff — its text is kept here.
+                </p>
+                <ReviewLineComposer
+                  :path-display="composer.pathDisplay"
+                  :side="composer.side"
+                  :start-line="composer.startLine"
+                  :end-line="composer.endLine"
+                  :saving="busyComposerIds.has(composer.id)"
+                  :error="composer.error ?? ''"
+                  :initial-text="composer.text"
+                  @save="(body) => void saveComposer(composer.id, body)"
+                  @cancel="removeComposer(composer.id)"
+                  @text-change="(text) => composerText(composer.id, text)"
+                />
+              </div>
+            </section>
 
             <!-- Unplaceable words whose file left the diff (§4.2): never lost. -->
             <section

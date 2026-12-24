@@ -916,7 +916,12 @@ async fn comments_update_operation(
                                             new_anchor = Some(anchor);
                                             new_subject_version = Some(subject_version);
                                             new_scope = Some("all".to_string());
-                                            new_snapshot_label = Some("all changes".to_string());
+                                            // `scope_identity(All)` spells the
+                                            // label as the empty string — a
+                                            // refreshed all-scope comment must
+                                            // carry exactly a fresh one would,
+                                            // never a redundant marker.
+                                            new_snapshot_label = Some(String::new());
                                         }
                                         Err(error) => {
                                             new_anchor = Some(ReviewAnchor::Change(refreshed));

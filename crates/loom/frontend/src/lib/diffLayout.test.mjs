@@ -64,19 +64,21 @@ test('hunk headers parse with and without explicit counts', () => {
 
 // --- expand gaps -------------------------------------------------------------------
 
-test('gap expansion math is exact: 20-line steps, all only while it fits', () => {
+test('gap expansion walks from the content it names: up from the following hunk, down from the preceding one', () => {
   assert.equal(EXPAND_STEP, 20);
   assert.equal(EXPAND_ALL_MAX, 40);
   const gap = buildGap('g', { start: 10, end: 75 }, { start: 12, end: 77 }, 100, 90);
   assert.ok(gap);
   assert.equal(gap.lines, 66);
+  // ↑ reveals the lines immediately above the following hunk (the gap's
+  // last 20), ↓ the lines immediately below the preceding hunk (its first 20).
   assert.deepEqual(gap.expandUp, {
-    old: { start: 10, end: 29 },
-    new: { start: 12, end: 31 },
-  });
-  assert.deepEqual(gap.expandDown, {
     old: { start: 56, end: 75 },
     new: { start: 58, end: 77 },
+  });
+  assert.deepEqual(gap.expandDown, {
+    old: { start: 10, end: 29 },
+    new: { start: 12, end: 31 },
   });
   assert.equal(gap.expandAll, null); // 66 > 40
   assert.equal(gap.atTop, false);
@@ -106,7 +108,9 @@ test('an added file has no old side in its gaps', () => {
   const gap = buildGap('g', null, { start: 30, end: 50 }, 0, 50);
   assert.ok(gap);
   assert.equal(gap.lines, 21);
-  assert.deepEqual(gap.expandUp, { old: null, new: { start: 30, end: 49 } });
+  // ↑ walks up from the file's bottom edge; ↓ walks down from its top.
+  assert.deepEqual(gap.expandUp, { old: null, new: { start: 31, end: 50 } });
+  assert.deepEqual(gap.expandDown, { old: null, new: { start: 30, end: 49 } });
   assert.equal(gap.atBottom, true);
 });
 
@@ -214,6 +218,102 @@ test('loaded expansions replace gap stretches with real expanded context rows', 
   assert.deepEqual(remaining.oldRange, { start: 3, end: 4 });
   assert.deepEqual(remaining.newRange, { start: 3, end: 4 });
   assert.deepEqual(remaining.expandUp, { old: { start: 3, end: 4 }, new: { start: 3, end: 4 } });
+});
+
+test('expandUp reveals the lines immediately above the following hunk, walking upward cleanly', () => {
+  // A 53-line gap between two hunks: old 7..59. ↑ loads old 40..59 (the
+  // lines the second hunk sits on), leaving the rest of the gap above.
+  const wideGapFile = file({
+    old_line_count: 100,
+    new_line_count: 100,
+    hunks: [
+      {
+        header: '@@ -5,2 +5,2 @@',
+        truncated: false,
+        lines: [
+          line({ kind: 'context', old_line: 5, new_line: 5, text: 'ctx-5' }),
+          line({ kind: 'context', old_line: 6, new_line: 6, text: 'ctx-6' }),
+        ],
+      },
+      {
+        header: '@@ -60,2 +60,2 @@',
+        truncated: false,
+        lines: [
+          line({ kind: 'context', old_line: 60, new_line: 60, text: 'ctx-60' }),
+          line({ kind: 'context', old_line: 61, new_line: 61, text: 'ctx-61' }),
+        ],
+      },
+    ],
+  });
+  const rows = buildUnifiedRows(wideGapFile);
+  const mid = rows
+    .map((r) => (r.kind === 'gap' ? r.gap : null))
+    .find((g) => g?.oldRange?.start === 7);
+  assert.ok(mid);
+  assert.deepEqual(mid.oldRange, { start: 7, end: 59 });
+  assert.deepEqual(mid.expandUp, { old: { start: 40, end: 59 }, new: { start: 40, end: 59 } });
+  assert.deepEqual(mid.expandDown, { old: { start: 7, end: 26 }, new: { start: 7, end: 26 } });
+  assert.equal(mid.expandAll, null); // 53 > 40
+
+  // Load what ↑ asked for: the expanded rows land directly above the second
+  // hunk, and the remaining gap (7..39) still walks upward from there.
+  const expanded = {
+    old: Object.fromEntries(
+      Array.from({ length: 20 }, (_, i) => [
+        40 + i,
+        { line_number: 40 + i, text: `real-${40 + i}`, tokens: null },
+      ]),
+    ),
+    new: Object.fromEntries(
+      Array.from({ length: 20 }, (_, i) => [
+        40 + i,
+        { line_number: 40 + i, text: `real-${40 + i}`, tokens: null },
+      ]),
+    ),
+  };
+  const next = buildUnifiedRows(wideGapFile, expanded);
+  const hunk2Header = next.findIndex(
+    (r) => r.kind === 'header' && r.header === '@@ -60,2 +60,2 @@',
+  );
+  assert.ok(hunk2Header > 0);
+  // … gap(7..39) … expanded(40..59) header(60) — the reveal is adjacent.
+  const before = next.slice(0, hunk2Header);
+  const expandedRows = before.filter((r) => r.kind === 'line' && r.cell.kind === 'expanded');
+  assert.equal(expandedRows.length, 20);
+  assert.equal(expandedRows[0].cell.oldLine, 40);
+  assert.equal(expandedRows.at(-1).cell.oldLine, 59);
+  const rest = before
+    .map((r) => (r.kind === 'gap' ? r.gap : null))
+    .find((g) => g?.oldRange?.start === 7);
+  assert.ok(rest);
+  assert.deepEqual(rest.oldRange, { start: 7, end: 39 });
+  assert.deepEqual(rest.expandUp, { old: { start: 20, end: 39 }, new: { start: 20, end: 39 } });
+});
+
+test('a truncated file suppresses expand gaps in both layouts', () => {
+  const truncated = file({
+    truncated: true,
+    old_line_count: 30,
+    new_line_count: 31,
+    hunks: [
+      {
+        header: '@@ -5,4 +5,5 @@',
+        truncated: false,
+        lines: [
+          line({ kind: 'context', old_line: 5, new_line: 5, text: 'ctx-5' }),
+          line({ kind: 'addition', new_line: 6, text: 'new-6' }),
+        ],
+      },
+    ],
+  });
+  // No gap bars anywhere — the bounded hunks are all the view serves, so
+  // the reviewer loads the full diff rather than "expanding" unserved lines.
+  assert.equal(buildUnifiedRows(truncated).filter((r) => r.kind === 'gap').length, 0);
+  assert.equal(buildSplitRows(truncated).filter((r) => r.kind === 'gap').length, 0);
+  // The same file, untruncated, still offers its margins.
+  const whole = file({ ...truncated, truncated: false });
+  assert.equal(buildUnifiedRows(whole).filter((r) => r.kind === 'gap').length, 2);
+  assert.equal(buildSplitRows(whole).filter((r) => r.kind === 'gap').length, 2);
 });
 
 // --- split rows --------------------------------------------------------------------

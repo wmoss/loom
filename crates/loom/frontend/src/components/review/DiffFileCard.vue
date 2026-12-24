@@ -172,97 +172,97 @@ function forwardSelection(selection: LineSelection) {
       <span class="shrink-0 font-mono text-2xs text-muted">{{ countsText }}</span>
     </header>
 
-    <template v-if="!collapsed">
-      <!-- Per-file strip: comments whose anchored lines left this view, plus
-           composers whose lines vanished on a refresh. Neither is ever lost. -->
-      <div
-        v-if="stripThreads.length > 0 || orphanComposers.length > 0"
-        class="border-b border-line bg-subtle/30 px-2 py-1.5"
-        data-testid="diff-file-strip"
-      >
-        <p class="mb-1 text-2xs font-semibold uppercase tracking-wide text-faint">
-          Off the current lines
-        </p>
-        <ReviewThreadCard
-          v-for="placed in stripThreads"
-          :key="placed.thread.id"
-          :review="placed.review"
-          :thread="placed.thread"
-          :operator="operator"
-          @updated="emit('thread-updated', $event)"
-          @close="emit('thread-close', $event)"
-          @reanchor="emit('thread-reanchor', $event)"
-        />
-        <div v-for="composer in orphanComposers" :key="composer.id" class="mb-1">
-          <p
-            class="mb-1 rounded bg-attn-soft px-2 py-1 text-2xs text-attn"
-            role="status"
-            :data-testid="`diff-composer-orphaned-${composer.id}`"
-          >
-            The lines this comment was started on no longer render — its text is kept here.
-          </p>
-          <ReviewLineComposer
-            :path-display="composer.pathDisplay"
-            :side="composer.side"
-            :start-line="composer.startLine"
-            :end-line="composer.endLine"
-            :saving="busyComposerIds.has(composer.id)"
-            :error="composer.error ?? ''"
-            :initial-text="composer.text"
-            @save="(body) => emit('save-composer', composer.id, body)"
-            @cancel="emit('cancel-composer', composer.id)"
-            @text-change="(text) => emit('composer-text', composer.id, text)"
-          />
-        </div>
-      </div>
-
-      <div ref="bodyEl" class="min-h-16 overflow-x-auto bg-code">
-        <p v-if="contentProblem" class="px-3 py-4 text-xs text-muted">
-          {{ contentProblem }}
-        </p>
-        <template v-else-if="file.hunks.length === 0 && !file.truncated">
-          <p class="px-3 py-4 text-xs text-muted">No text changes.</p>
-        </template>
-        <DiffHunkTable
-          v-else-if="tableMounted"
-          :file="file"
-          :layout="layout"
-          :expanded="expanded"
-          :expanding="expanding"
-          :threads="threads"
-          :open-thread-ids="openThreadIds"
-          :operator="operator"
-          :reanchor-active="reanchorActive"
-          :reanchor-thread-id="reanchorThreadId"
-          :composers="composers"
-          :busy-composer-ids="busyComposerIds"
-          @expand="emit('expand', $event)"
-          @load-full="emit('load-full')"
-          @open-composer="forwardSelection"
-          @select-range="
-            (selection) =>
-              emit('select-range', {
-                ...selection,
-                pathBytes: file.path.bytes,
-                pathDisplay: file.path.display,
-              })
-          "
-          @save-composer="(id, body) => emit('save-composer', id, body)"
-          @cancel-composer="(id) => emit('cancel-composer', id)"
-          @composer-text="(id, text) => emit('composer-text', id, text)"
-          @thread-updated="emit('thread-updated', $event)"
-          @thread-close="emit('thread-close', $event)"
-          @thread-reanchor="emit('thread-reanchor', $event)"
-          @unfold="emit('unfold', $event)"
-        />
+    <!-- Per-file strip: comments whose anchored lines left this view, plus
+         composers whose lines vanished on a refresh. Neither is ever lost —
+         and both stay visible even while the file is collapsed, so words on a
+         collapsed generated file never disappear. -->
+    <div
+      v-if="stripThreads.length > 0 || orphanComposers.length > 0"
+      class="border-b border-line bg-subtle/30 px-2 py-1.5"
+      data-testid="diff-file-strip"
+    >
+      <p class="mb-1 text-2xs font-semibold uppercase tracking-wide text-faint">
+        Off the current lines
+      </p>
+      <ReviewThreadCard
+        v-for="placed in stripThreads"
+        :key="placed.thread.id"
+        :review="placed.review"
+        :thread="placed.thread"
+        :operator="operator"
+        @updated="emit('thread-updated', $event)"
+        @close="emit('thread-close', $event)"
+        @reanchor="emit('thread-reanchor', $event)"
+      />
+      <div v-for="composer in orphanComposers" :key="composer.id" class="mb-1">
         <p
-          v-else
-          class="select-none px-3 py-4 text-2xs text-faint"
-          data-testid="diff-file-placeholder"
+          class="mb-1 rounded bg-attn-soft px-2 py-1 text-2xs text-attn"
+          role="status"
+          :data-testid="`diff-composer-orphaned-${composer.id}`"
         >
-          Diff loads as it approaches the viewport…
+          The lines this comment was started on no longer render — its text is kept here.
         </p>
+        <ReviewLineComposer
+          :path-display="composer.pathDisplay"
+          :side="composer.side"
+          :start-line="composer.startLine"
+          :end-line="composer.endLine"
+          :saving="busyComposerIds.has(composer.id)"
+          :error="composer.error ?? ''"
+          :initial-text="composer.text"
+          @save="(body) => emit('save-composer', composer.id, body)"
+          @cancel="emit('cancel-composer', composer.id)"
+          @text-change="(text) => emit('composer-text', composer.id, text)"
+        />
       </div>
-    </template>
+    </div>
+
+    <div v-if="!collapsed" ref="bodyEl" class="min-h-16 overflow-x-auto bg-code">
+      <p v-if="contentProblem" class="px-3 py-4 text-xs text-muted">
+        {{ contentProblem }}
+      </p>
+      <template v-else-if="file.hunks.length === 0 && !file.truncated">
+        <p class="px-3 py-4 text-xs text-muted">No text changes.</p>
+      </template>
+      <DiffHunkTable
+        v-else-if="tableMounted"
+        :file="file"
+        :layout="layout"
+        :expanded="expanded"
+        :expanding="expanding"
+        :threads="threads"
+        :open-thread-ids="openThreadIds"
+        :operator="operator"
+        :reanchor-active="reanchorActive"
+        :reanchor-thread-id="reanchorThreadId"
+        :composers="composers"
+        :busy-composer-ids="busyComposerIds"
+        @expand="emit('expand', $event)"
+        @load-full="emit('load-full')"
+        @open-composer="forwardSelection"
+        @select-range="
+          (selection) =>
+            emit('select-range', {
+              ...selection,
+              pathBytes: file.path.bytes,
+              pathDisplay: file.path.display,
+            })
+        "
+        @save-composer="(id, body) => emit('save-composer', id, body)"
+        @cancel-composer="(id) => emit('cancel-composer', id)"
+        @composer-text="(id, text) => emit('composer-text', id, text)"
+        @thread-updated="emit('thread-updated', $event)"
+        @thread-close="emit('thread-close', $event)"
+        @thread-reanchor="emit('thread-reanchor', $event)"
+        @unfold="emit('unfold', $event)"
+      />
+      <p
+        v-else
+        class="select-none px-3 py-4 text-2xs text-faint"
+        data-testid="diff-file-placeholder"
+      >
+        Diff loads as it approaches the viewport…
+      </p>
+    </div>
   </article>
 </template>

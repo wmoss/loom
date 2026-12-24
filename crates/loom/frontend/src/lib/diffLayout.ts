@@ -43,11 +43,13 @@ export interface ExpandGap {
   lines: number;
   oldRange: LineSpan | null;
   newRange: LineSpan | null;
-  /** The first `EXPAND_STEP` lines of the gap — toward the earlier context
-   *  or the top of the file. */
+  /** The last `EXPAND_STEP` lines of the gap — immediately above the
+   *  following hunk, walking upward toward the earlier context or the top
+   *  of the file. */
   expandUp: ExpandAction | null;
-  /** The last `EXPAND_STEP` lines of the gap — toward the later context or
-   *  the bottom of the file. */
+  /** The first `EXPAND_STEP` lines of the gap — immediately below the
+   *  preceding hunk, walking downward toward the later context or the
+   *  bottom of the file. */
   expandDown: ExpandAction | null;
   /** The whole gap, offered only while it fits `EXPAND_ALL_MAX`. */
   expandAll: ExpandAction | null;
@@ -136,17 +138,21 @@ export function buildGap(
   const lines = oldRange
     ? oldRange.end - oldRange.start + 1
     : (newRange as LineSpan).end - (newRange as LineSpan).start + 1;
+  // Walking upward: the LAST `EXPAND_STEP` lines, adjacent to the content
+  // below the gap (GitHub-style ↑ — expand up from the following hunk).
   const up = expandAction(
     oldRange,
     newRange,
-    (r) => ({ start: r.start, end: Math.min(r.start + EXPAND_STEP - 1, r.end) }),
-    (r) => ({ start: r.start, end: Math.min(r.start + EXPAND_STEP - 1, r.end) }),
+    (r) => ({ start: Math.max(r.start, r.end - EXPAND_STEP + 1), end: r.end }),
+    (r) => ({ start: Math.max(r.start, r.end - EXPAND_STEP + 1), end: r.end }),
   );
+  // Walking downward: the FIRST `EXPAND_STEP` lines, adjacent to the content
+  // above the gap (↓ — expand down from the preceding hunk).
   const down = expandAction(
     oldRange,
     newRange,
-    (r) => ({ start: Math.max(r.start, r.end - EXPAND_STEP + 1), end: r.end }),
-    (r) => ({ start: Math.max(r.start, r.end - EXPAND_STEP + 1), end: r.end }),
+    (r) => ({ start: r.start, end: Math.min(r.start + EXPAND_STEP - 1, r.end) }),
+    (r) => ({ start: r.start, end: Math.min(r.start + EXPAND_STEP - 1, r.end) }),
   );
   const all =
     lines <= EXPAND_ALL_MAX
@@ -262,10 +268,16 @@ export function buildUnifiedRows(
   if (file.hunks.length === 0) return rows;
   const oldTotal = file.old_line_count;
   const newTotal = file.new_line_count;
+  // A truncated file serves bounded hunks only: expanding "context" here
+  // would fetch unserved diff lines and paste them as plain context, so the
+  // gaps stay hidden until the reviewer loads the full diff (which clears
+  // `truncated` and re-arms real expansion).
+  const expandable = !file.truncated;
   let lastOld: number | null = null;
   let lastNew: number | null = null;
 
   const gapBefore = (oldStart: number | null, newStart: number | null) => {
+    if (!expandable) return;
     const oldRange =
       oldStart !== null && oldStart - 1 > (lastOld ?? 0)
         ? { start: (lastOld ?? 0) + 1, end: oldStart - 1 }
@@ -324,7 +336,7 @@ export function buildUnifiedRows(
   }
 
   // The bottom-of-file region: expandable to the file's true last line.
-  emitBottom();
+  if (expandable) emitBottom();
   return rows;
 
   function emitBottom() {
@@ -389,6 +401,9 @@ export function buildSplitRows(
   if (file.hunks.length === 0) return rows;
   const oldTotal = file.old_line_count;
   const newTotal = file.new_line_count;
+  // Truncated files offer Load full diff, not context expansion (see
+  // buildUnifiedRows).
+  const expandable = !file.truncated;
   let lastOld: number | null = null;
   let lastNew: number | null = null;
 
@@ -420,6 +435,7 @@ export function buildSplitRows(
   };
 
   const gapBefore = (oldStart: number | null, newStart: number | null) => {
+    if (!expandable) return;
     const oldRange =
       oldStart !== null && oldStart - 1 > (lastOld ?? 0)
         ? { start: (lastOld ?? 0) + 1, end: oldStart - 1 }
@@ -525,6 +541,7 @@ export function buildSplitRows(
   }
 
   // The bottom-of-file region, paired across both columns.
+  if (!expandable) return rows;
   const oldRange = oldTotal > (lastOld ?? 0) ? { start: (lastOld ?? 0) + 1, end: oldTotal } : null;
   const newRange = newTotal > (lastNew ?? 0) ? { start: (lastNew ?? 0) + 1, end: newTotal } : null;
   if (oldRange || newRange) {

@@ -124,13 +124,14 @@ watch(
           {{ row.node.pendingCount }}
         </span>
         <span
-          v-if="row.type === 'file' && (row.node.additions !== null || row.node.deletions !== null)"
+          v-if="row.type === 'file' && row.node.additions === null && row.node.deletions === null"
           class="shrink-0 font-mono text-2xs tabular-nums text-faint"
+          title="Binary or otherwise uncountable content"
         >
-          +{{ row.node.additions ?? '–' }} −{{ row.node.deletions ?? '–' }}
+          binary
         </span>
         <span v-else class="shrink-0 font-mono text-2xs tabular-nums text-faint">
-          +{{ row.node.additions }} −{{ row.node.deletions }}
+          +{{ row.node.additions ?? '–' }} −{{ row.node.deletions ?? '–' }}
         </span>
       </button>
     </div>

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from 'vue';
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { getSessionCommits } from '../api';
 import { timeAgo } from '../lib/time';
@@ -119,6 +119,14 @@ onActivated(() => {
   openStream();
   void load();
 });
+// A warm v-show tab flip back to the Commits pane re-snapshots too: the
+// branch moved while the surface was hidden (feature spec §10).
+watch(
+  () => props.active,
+  (active) => {
+    if (active) void load();
+  },
+);
 onDeactivated(closeStream);
 onBeforeUnmount(() => {
   closeStream();

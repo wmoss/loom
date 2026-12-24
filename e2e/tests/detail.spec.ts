@@ -49,8 +49,14 @@ test.describe('session detail view', () => {
     await expect(help.locator('[data-command-id="session.tab.conversation"] + dd')).toContainText(
       'Open Conversation',
     );
+    await expect(help.locator('[data-command-id="session.tab.commits"] + dd')).toContainText(
+      'Open Commits',
+    );
     await expect(help.locator('[data-command-id="session.tab.review"] + dd')).toContainText(
-      'Open Review',
+      'Open Code Review',
+    );
+    await expect(help.locator('[data-command-id="session.tab.artifacts"] + dd')).toContainText(
+      'Open Artifacts',
     );
     await page.keyboard.press('Escape');
     await expect(help).toHaveCount(0);
@@ -58,25 +64,27 @@ test.describe('session detail view', () => {
 
     const renameButton = page.getByRole('button', { name: 'Rename' });
     await renameButton.focus();
+    // 1..N map straight onto the visible top-level tabs: Agent, Conversation,
+    // Commits, Code Review, Artifacts — each route-backed tab lands on its
+    // own canonical path.
     await page.keyboard.press('2');
     await expect(page.locator('[data-tab="conversation"]')).toHaveAttribute(
       'aria-selected',
       'true',
     );
     await page.keyboard.press('3');
+    await expect(page.locator('[data-tab="commits"]')).toHaveAttribute('aria-selected', 'true');
+    await expect(page).toHaveURL(`${weaver.baseUrl}/s/${s.id}/commits`);
+    await page.keyboard.press('4');
     await expect(page.locator('[data-tab="review"]')).toHaveAttribute('aria-selected', 'true');
-    await expect(page).toHaveURL(new RegExp(`/s/${s.id}/artifacts(?:/|$)`));
-    await page.keyboard.press('c');
-    await expect(page).toHaveURL(`${weaver.baseUrl}/s/${s.id}/changes`);
-    await page.keyboard.press('a');
+    await expect(page).toHaveURL(`${weaver.baseUrl}/s/${s.id}/review`);
+    await page.keyboard.press('5');
+    await expect(page.locator('[data-tab="artifacts"]')).toHaveAttribute('aria-selected', 'true');
     await expect(page).toHaveURL(new RegExp(`/s/${s.id}/artifacts(?:/|$)`));
     await page.keyboard.press('[');
-    await expect(page.locator('[data-tab="conversation"]')).toHaveAttribute(
-      'aria-selected',
-      'true',
-    );
-    await page.keyboard.press(']');
     await expect(page.locator('[data-tab="review"]')).toHaveAttribute('aria-selected', 'true');
+    await page.keyboard.press(']');
+    await expect(page.locator('[data-tab="artifacts"]')).toHaveAttribute('aria-selected', 'true');
     await page.keyboard.press('1');
     await expect(page.locator('[data-tab="terminal"]')).toHaveAttribute('aria-selected', 'true');
     await expect(page).toHaveURL(`${weaver.baseUrl}/s/${s.id}`);
@@ -535,7 +543,8 @@ test.describe('session detail view', () => {
     const mobileDetails = more.getByTestId('mobile-session-details');
     const mobileSettings = more.getByRole('link', { name: 'Settings' });
     await expect(more.getByTestId('mobile-session-agent')).toBeVisible();
-    await expect(more.getByTestId('mobile-session-changes')).toBeVisible();
+    await expect(more.getByTestId('mobile-session-review')).toBeVisible();
+    await expect(more.getByTestId('mobile-session-commits')).toBeVisible();
     await expect(mobileDetails).toBeFocused();
     await page.keyboard.press('Shift+Tab');
     await expect(mobileSettings).toBeFocused();
@@ -575,7 +584,17 @@ test.describe('session detail view', () => {
     expect(detailsBox!.x + detailsBox!.width).toBeLessThanOrEqual(390);
     await page.keyboard.press('Escape');
 
-    // Work-surface switches stay within the warm SessionDetail instance.
+    // Work-surface switches stay within the warm SessionDetail instance: the
+    // More sheet's Code Review button opens the route-backed review pane.
+    await moreButton.click();
+    await page.getByTestId('mobile-session-review').click();
+    await expect(page).toHaveURL(`${weaver.baseUrl}/s/${s.id}/review`);
+    await expect(page.getByTestId('code-review-panel')).toBeVisible();
+    await moreButton.click();
+    await page.getByTestId('mobile-session-commits').click();
+    await expect(page).toHaveURL(`${weaver.baseUrl}/s/${s.id}/commits`);
+    await expect(page.getByTestId('commits-panel')).toBeVisible();
+
     await primary.getByRole('button', { name: 'Artifacts' }).click();
     await expect(page).toHaveURL(new RegExp(`/s/${s.id}/artifacts`));
 
@@ -618,7 +637,8 @@ test.describe('session detail view', () => {
     const shells = page.getByTestId('mobile-session-shells');
     await expect(shells).toBeVisible();
     await expect(page.getByTestId('mobile-session-agent')).toHaveCount(0);
-    await expect(page.getByTestId('mobile-session-changes')).toBeVisible();
+    await expect(page.getByTestId('mobile-session-review')).toBeVisible();
+    await expect(page.getByTestId('mobile-session-commits')).toBeVisible();
     await shells.click();
     await expect(page.getByTestId('acp-open-shell')).toBeVisible();
     await expect(primary.getByRole('button', { name: 'More' })).toHaveClass(/text-fg/);
