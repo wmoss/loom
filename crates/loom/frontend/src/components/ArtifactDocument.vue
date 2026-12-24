@@ -13,21 +13,15 @@ import {
 import { useRouter } from 'vue-router';
 import { renderTokens } from '../markdown-render';
 import { useMarkdownDoc, routeDocLink } from '../lib/markdownDoc';
-import type { Anchor, IssueRefStatus, Review, ReviewComment } from '../types';
+import { me } from '../auth';
+import type { IssueRefStatus, Review, ReviewThread } from '../types';
 import {
-  addReviewComment,
-  createReview,
-  deleteReviewComment,
-  discardReview,
-  listArtifactReviews,
-  resolveThread,
-  retryReviewRound,
-  sendReviewComment,
-  setReviewCommentResolution,
-  submitReview,
-  updateReviewComment,
-  updateReviewNote,
   ApiError,
+  createReview,
+  createReviewComment,
+  listArtifactReviews,
+  sendArtifactComment,
+  updateReviewComment,
 } from '../api';
 import {
   captureAnchor,
@@ -38,9 +32,28 @@ import {
   COMMENT_UI_ATTR,
   type TextAnchor,
 } from '../discussion-anchor';
-import { ReviewDraftController } from '../lib/reviewDraftController';
-import ReviewCommentCard from './ReviewCommentCard.vue';
-import ReviewTray from './ReviewTray.vue';
+import {
+  conflictReviewFrom,
+  loudestMarkerState,
+  wayfindingOrder,
+  type WaypointPlacement,
+} from '../lib/reviewState';
+import { openSessionEvents, type SessionEventsHandle } from '../lib/sessionEvents';
+import InlineConfirm from './InlineConfirm.vue';
+import ReviewNoteHistory from './review/ReviewNoteHistory.vue';
+import ReviewSubmissionTray from './review/ReviewSubmissionTray.vue';
+import ReviewThreadCard from './review/ReviewThreadCard.vue';
+import ReviewWayfindingPill from './review/ReviewWayfindingPill.vue';
+
+// The document review surface: one rendered artifact revision with the
+// unified multi-round review envelope laid over it (feature spec §8). The
+// same shared components the change-set workspace uses render here — note
+// history at the top, the scope-agnostic submission tray with the single
+// overall-note composer, inline thread cards under their anchored blocks,
+// and the wayfinding pill across every unresolved thread. Anchors are quoted
+// text spans captured from the rendered revision (validated server-side);
+// a quote that no longer renders drops to a clearly labeled stale section
+// instead of disappearing, and is repaired by selecting replacement text.
 
 // Dock/pop swaps mounts of the same document. Keep a small in-memory scroll
 // ledger keyed by session + artifact + revision so the document remains where
@@ -153,26 +166,19 @@ const { body, error, tokens, ctx } = useMarkdownDoc(props, () => {
 
 // --- review state -----------------------------------------------------------
 
-type ReviewEntry = { review: Review; comment: ReviewComment };
+/** One document thread and the envelope it lives on. */
+interface ThreadEntry {
+  review: Review;
+  thread: ReviewThread;
+}
 
 const reviews = ref<Review[]>([]);
 const reviewError = ref('');
 const reviewNotice = ref('');
 const composerError = ref('');
-const trayError = ref('');
 const commentErrors = ref<Record<number, string>>({});
-const deliveryErrors = ref<Record<number, string>>({});
 const activeId = ref<number | null>(null);
-const trayOpen = ref(false);
-const overallNote = ref('');
-const summarySaving = ref(false);
-const summaryDirty = ref(false);
-let summarySaveTimer: ReturnType<typeof setTimeout> | null = null;
-const acknowledgeOutdated = ref(false);
-const submitting = ref(false);
-const discarding = ref(false);
 const layoutBusy = ref(false);
-let releaseLayoutBarrier: (() => void) | null = null;
 let layoutReturnFocus: HTMLElement | null = null;
 // Live swap requests: the host freezes the surface around a route navigation
 // while the panel freezes it again for the content swap inside, so a busy
@@ -180,14 +186,27 @@ let layoutReturnFocus: HTMLElement | null = null;
 let layoutDepth = 0;
 const reanchorCommentId = ref<number | null>(null);
 
-const draft = computed(() => reviews.value.find((review) => review.pending_count > 0) ?? null);
-const draftEntries = computed<ReviewEntry[]>(() =>
-  (draft.value?.threads ?? []).map((comment) => ({ review: draft.value!, comment })),
+/** The signed-in operator; `created_by === operator` owns the pending words. */
+const operator = computed(() => me.username ?? '');
+/** The caller's own envelope, wherever the note and pending words live. */
+const ownReview = computed(
+  () => reviews.value.find((review) => review.created_by === operator.value) ?? null,
 );
-const allEntries = computed<ReviewEntry[]>(() => {
-  const entries: ReviewEntry[] = [];
+/** Every pending word the caller has on this document — the quick-send gate. */
+const pendingWords = computed(() => ownReview.value?.pending_count ?? 0);
+
+const reviewSubject = computed(() => ({
+  kind: 'artifact' as const,
+  key: props.artifactName,
+}));
+
+/** Document threads across every review (mine and peers'), in id order. */
+const allEntries = computed<ThreadEntry[]>(() => {
+  const entries: ThreadEntry[] = [];
   for (const review of reviews.value) {
-    for (const comment of review.threads) entries.push({ review, comment });
+    for (const thread of review.threads) {
+      if (thread.kind === 'document') entries.push({ review, thread });
+    }
   }
   return entries;
 });
@@ -202,82 +221,44 @@ function replaceReview(next: Review) {
   }
 }
 
-function conflictReview(error: unknown): Review | null {
-  if (!(error instanceof ApiError) || error.status !== 409) return null;
-  const details = error.body.details;
-  if (!details || typeof details !== 'object') return null;
-  const fresh = (details as { review?: unknown }).review;
-  if (!fresh || typeof fresh !== 'object' || typeof (fresh as Review).id !== 'number') return null;
-  const review = fresh as Review;
-  if (review.status === 'draft') draftController.reconcile(review);
-  else {
-    replaceReview(review);
-    draftController.clearOwnership();
-  }
-  const liveIds = new Set(allEntries.value.map((entry) => entry.comment.id));
-  if (activeId.value != null && !liveIds.has(activeId.value)) activeId.value = null;
-  if (reanchorCommentId.value != null && !liveIds.has(reanchorCommentId.value)) {
-    reanchorCommentId.value = null;
-  }
-  void nextTick(locateCycle);
-  return review;
-}
-
+/** Install a 409's fresh envelope, then say what happened in one line. */
 function mutationMessage(error: unknown): string {
-  if (conflictReview(error)) {
-    return 'This draft changed elsewhere. The latest review is loaded; review it before retrying.';
+  const fresh = conflictReviewFrom(error);
+  if (fresh) {
+    replaceReview(fresh);
+    return 'This review changed elsewhere. The latest review is loaded; review it before retrying.';
   }
-  return (error as Error).message;
+  return error instanceof Error ? error.message : 'the change could not be saved';
 }
 
-function setCommentMutationError(commentId: number, error: unknown): string {
-  const message = mutationMessage(error);
-  if (allEntries.value.some((entry) => entry.comment.id === commentId)) {
-    commentErrors.value[commentId] = message;
-  } else {
-    trayError.value = message;
-  }
-  return message;
-}
+// --- load + live freshness --------------------------------------------------
 
-const draftController = new ReviewDraftController<Review>({
-  async saveSummary(item, summary) {
-    let current = item;
-    if (!current) {
-      if (!summary.trim()) return null;
-      current = await createReview(props.id, {
-        subject_kind: 'artifact',
-        subject_key: props.artifactName,
-      });
-    }
-    if (current.pending_note === summary) return current;
-    summarySaving.value = true;
-    trayError.value = '';
-    try {
-      return await updateReviewNote(current.id, current.revision, summary);
-    } finally {
-      summarySaving.value = false;
-    }
-  },
-  onDraft(next) {
-    if (next) replaceReview(next);
-  },
-  onSummary(summary, dirty) {
-    overallNote.value = summary;
-    summaryDirty.value = dirty;
-  },
-});
+let refreshEpoch = 0;
+let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+const REFRESH_DEBOUNCE_MS = 250;
+
+/** A burst of events coalesces into one refresh (§10). */
+function scheduleRefresh() {
+  if (refreshTimer != null) return;
+  refreshTimer = setTimeout(() => {
+    refreshTimer = null;
+    void loadReviews();
+  }, REFRESH_DEBOUNCE_MS);
+}
 
 async function loadReviews() {
-  const epoch = draftController.beginRefresh();
+  const epoch = ++refreshEpoch;
   try {
     const loaded = await listArtifactReviews(props.id, props.artifactName);
-    const nextDraft = loaded.find((review) => review.status === 'draft') ?? null;
-    if (!draftController.acceptRefresh(epoch, nextDraft)) return;
-    reviews.value = loaded;
+    if (epoch !== refreshEpoch) return; // a newer snapshot superseded this one
     reviewError.value = '';
-    if (activeId.value != null && !allEntries.value.some((x) => x.comment.id === activeId.value)) {
-      activeId.value = null;
+    // A re-snapshot that changes nothing must be invisible (§10): no
+    // re-render, no scroll reset, no disruption of open editors.
+    if (JSON.stringify(loaded) !== JSON.stringify(reviews.value)) reviews.value = loaded;
+    const liveIds = new Set(allEntries.value.map((entry) => entry.thread.id));
+    if (activeId.value != null && !liveIds.has(activeId.value)) activeId.value = null;
+    if (reanchorCommentId.value != null && !liveIds.has(reanchorCommentId.value)) {
+      reanchorCommentId.value = null;
     }
   } catch (e) {
     reviewError.value = (e as Error).message;
@@ -286,21 +267,98 @@ async function loadReviews() {
   locateCycle();
 }
 
-function editOverallValue(summary: string) {
-  draftController.editSummary(summary);
-  if (!draftController.draft && !summary.trim()) return;
-  if (summarySaveTimer) clearTimeout(summarySaveTimer);
-  summarySaveTimer = setTimeout(() => {
-    summarySaveTimer = null;
-    void saveOverallNote();
-  }, 400);
+const REVIEW_EVENT_KINDS = [
+  'review_submitted',
+  'review_delivery',
+  'review_reply',
+  'review_resolved',
+];
+
+function onReviewEvent(event: unknown): void {
+  const data = (
+    event as { data?: { session_id?: string; subject?: { kind?: string; key?: string } } } | null
+  )?.data;
+  if (data?.session_id && data.session_id !== props.id) return;
+  if (data?.subject?.kind && data.subject.kind !== 'artifact') return;
+  if (data?.subject?.key && data.subject.key !== props.artifactName) return;
+  scheduleRefresh();
+}
+
+function onArtifactWritten(event: unknown): void {
+  const name = (event as { data?: { name?: string } } | null)?.data?.name;
+  if (name && name !== props.artifactName) return;
+  scheduleRefresh();
+}
+
+/** Still called by ArtifactsPanel, which forwards its own topic handle's
+ *  frames here; the panel's subscription and ours coalesce into one refresh. */
+async function onCommentEvent(
+  kind: string,
+  data: { artifact?: string; subject_key?: string; session_id?: string },
+): Promise<void> {
+  if (data.session_id && data.session_id !== props.id) return;
+  if (data.artifact && data.artifact !== props.artifactName) return;
+  if (kind === 'artifact_written' || REVIEW_EVENT_KINDS.includes(kind)) scheduleRefresh();
+}
+
+// --- open/fold lifecycle ----------------------------------------------------
+
+// Pending and unresolved threads start open; resolved threads start folded.
+// Only newly seen (or reopened) threads are seeded — a re-snapshot or refresh
+// never resets the threads the person already toggled by hand.
+const openThreadIds = ref(new Set<number>());
+const seenResolved = new Map<number, boolean>();
+watch(
+  allEntries,
+  (entries) => {
+    const next = new Set<number>();
+    for (const { thread } of entries) {
+      const was = seenResolved.get(thread.id);
+      seenResolved.set(thread.id, thread.resolved);
+      if (was === undefined) {
+        if (thread.round_id === null || !thread.resolved) next.add(thread.id);
+      } else {
+        // A reply on a resolved thread reopens it — never leave a fresh
+        // answer hidden inside a folded card.
+        if ((was && !thread.resolved) || openThreadIds.value.has(thread.id)) {
+          next.add(thread.id);
+        }
+      }
+    }
+    openThreadIds.value = next;
+  },
+  { immediate: true },
+);
+
+function openThread(threadId: number) {
+  if (openThreadIds.value.has(threadId)) return;
+  const next = new Set(openThreadIds.value);
+  next.add(threadId);
+  openThreadIds.value = next;
+}
+
+function markerKeyFor(threadId: number): string {
+  for (const [block, entries] of cardsByBlock.value) {
+    if (entries.some((entry) => entry.thread.id === threadId)) return `block-${block}`;
+  }
+  return 'stale';
+}
+
+async function closeThread(threadId: number) {
+  if (activeId.value === threadId) activeId.value = null;
+  const next = new Set(openThreadIds.value);
+  next.delete(threadId);
+  openThreadIds.value = next;
+  const markerKey = markerKeyFor(threadId);
+  await nextTick();
+  scrollerEl.value?.querySelector<HTMLElement>(`[data-folded-key="${markerKey}"]`)?.focus();
 }
 
 // --- locate + paint + group -------------------------------------------------
 
-const cardsByBlock = ref<Map<number, ReviewEntry[]>>(new Map());
-const locatedEntries = ref<{ entry: ReviewEntry; range: Range }[]>([]);
-const orphaned = ref<ReviewEntry[]>([]);
+const cardsByBlock = ref<Map<number, ThreadEntry[]>>(new Map());
+const locatedEntries = ref<{ entry: ThreadEntry; range: Range }[]>([]);
+const orphaned = ref<ThreadEntry[]>([]);
 
 const pending = ref<{
   anchor: TextAnchor & { block_index?: number | null };
@@ -309,7 +367,6 @@ const pending = ref<{
 let pendingRange: Range | null = null;
 const pendingBlock = ref(-1);
 const pendingDraft = ref('');
-const editingCommentId = ref<number | null>(null);
 const savingComment = ref(false);
 
 function locateCycle() {
@@ -321,11 +378,22 @@ function locateCycle() {
     clearHighlights();
     return;
   }
-  const located: { entry: ReviewEntry; range: Range; block: number }[] = [];
-  const unlocated: ReviewEntry[] = [];
+  const located: { entry: ThreadEntry; range: Range; block: number }[] = [];
+  const unlocated: ThreadEntry[] = [];
   for (const entry of allEntries.value) {
-    const anchor = entry.comment.anchor as Anchor;
-    const range = locate(root, anchor);
+    const anchor = entry.thread.anchor;
+    if (!anchor || !('quote' in anchor)) {
+      unlocated.push(entry);
+      continue;
+    }
+    // The generated DTO marks the disambiguation context optional; `locate`
+    // wants it spelled out, so default the fields exactly as the server's
+    // serde defaults read them.
+    const range = locate(root, {
+      quote: anchor.quote,
+      prefix: anchor.prefix ?? '',
+      suffix: anchor.suffix ?? '',
+    });
     if (!range) {
       unlocated.push(entry);
       continue;
@@ -338,16 +406,16 @@ function locateCycle() {
   }
   locatedEntries.value = located.map(({ entry, range }) => ({ entry, range }));
 
-  const paintable = located.filter(({ entry }) => entry.comment.status !== 'resolved');
+  const paintable = located.filter(({ entry }) => !entry.thread.resolved);
   const activeRange =
-    paintable.find(({ entry }) => entry.comment.id === activeId.value)?.range ?? null;
+    paintable.find(({ entry }) => entry.thread.id === activeId.value)?.range ?? null;
   paintHighlights(
     paintable.map(({ range }) => range),
     activeRange,
   );
 
   located.sort((a, b) => a.range.compareBoundaryPoints(Range.START_TO_START, b.range));
-  const byBlock = new Map<number, ReviewEntry[]>();
+  const byBlock = new Map<number, ThreadEntry[]>();
   for (const { entry, block } of located) {
     const entries = byBlock.get(block);
     if (entries) entries.push(entry);
@@ -368,6 +436,7 @@ function locateCycle() {
 
 watch(activeId, locateCycle);
 watch(allEntries, () => nextTick(locateCycle));
+
 // --- keyboard/mouse selection affordance -----------------------------------
 
 const selectionButton = ref<{
@@ -377,7 +446,6 @@ const selectionButton = ref<{
   left: number;
 } | null>(null);
 const buttonEl = ref<HTMLElement | null>(null);
-const reviewTrayRef = ref<InstanceType<typeof ReviewTray> | null>(null);
 
 function updateSelectionButton() {
   const root = body.value;
@@ -481,34 +549,57 @@ function onDocMouseDown(event: MouseEvent) {
   selectionButton.value = null;
 }
 
+function focusComposer() {
+  containerEl.value
+    ?.querySelector<HTMLTextAreaElement>('[data-testid="review-comment-composer"] textarea')
+    ?.focus();
+}
+
 async function useSelection() {
-  if (!selectionButton.value) return;
+  const button = selectionButton.value;
+  if (!button) return;
   const selection = window.getSelection();
   const range = selection?.rangeCount ? selection.getRangeAt(0).cloneRange() : null;
-  const anchor = selectionButton.value.anchor;
-  const subjectVersion = selectionButton.value.subjectVersion;
+  const anchor = button.anchor;
+  const subjectVersion = button.subjectVersion;
+
+  // One selection composer at a time; typed words are never silently lost.
+  if (reanchorCommentId.value == null && pending.value && pendingDraft.value.trim() !== '') {
+    composerError.value = 'Add or cancel the open comment before starting another.';
+    await nextTick();
+    focusComposer();
+    return;
+  }
   selectionButton.value = null;
 
-  if (reanchorCommentId.value != null && draft.value) {
-    const commentId = reanchorCommentId.value;
-    commentErrors.value[commentId] = '';
+  const reanchorId = reanchorCommentId.value;
+  if (reanchorId != null) {
+    const entry = allEntries.value.find((candidate) => candidate.thread.id === reanchorId);
+    if (!entry) {
+      reanchorCommentId.value = null;
+      return;
+    }
+    commentErrors.value[reanchorId] = '';
+    savingComment.value = true;
     try {
-      const updated = await draftController.command(async (current) => {
-        if (!current) throw new Error('review draft is no longer available');
-        return updateReviewComment(current.id, commentId, {
-          expected_revision: current.revision,
+      const updated = await tracked(() =>
+        updateReviewComment(entry.review.id, reanchorId, {
+          expected_revision: entry.review.revision,
           anchor: { kind: 'document', ...anchor },
           subject_version: subjectVersion,
-        });
-      });
-      activeId.value = commentId;
+        }),
+      );
+      replaceReview(updated);
+      activeId.value = reanchorId;
       reanchorCommentId.value = null;
       reviewNotice.value = `Comment re-anchored to revision ${subjectVersion}.`;
       selection?.removeAllRanges();
       await nextTick();
       locateCycle();
     } catch (e) {
-      setCommentMutationError(commentId, e);
+      commentErrors.value[reanchorId] = mutationMessage(e);
+    } finally {
+      savingComment.value = false;
     }
     return;
   }
@@ -516,12 +607,11 @@ async function useSelection() {
   pendingRange = range;
   pending.value = { anchor, subjectVersion };
   pendingDraft.value = '';
+  composerError.value = '';
   selection?.removeAllRanges();
   locateCycle();
   await nextTick();
-  containerEl.value
-    ?.querySelector<HTMLTextAreaElement>('[data-testid="review-comment-composer"] textarea')
-    ?.focus();
+  focusComposer();
 }
 
 // --- links + click-to-focus -------------------------------------------------
@@ -557,86 +647,110 @@ function onArticleClick(event: MouseEvent) {
       return false;
     }
   });
-  if (hit) focusComment(hit.entry.comment.id);
+  if (hit) void focusComment(hit.entry.thread.id);
 }
 
-async function focusComment(commentId: number) {
-  activeId.value = commentId;
+async function focusComment(threadId: number) {
+  activeId.value = threadId;
+  openThread(threadId);
   await nextTick();
-  const located = locatedEntries.value.find((entry) => entry.entry.comment.id === commentId);
   const scroller = scrollerEl.value;
   if (!scroller) return;
-  if (!located) {
-    const card = scroller.querySelector<HTMLElement>(`[data-review-card="${commentId}"]`);
-    card?.scrollIntoView({ block: 'center' });
-    card?.focus();
-    return;
+  const located = locatedEntries.value.find((entry) => entry.entry.thread.id === threadId);
+  if (located) {
+    const scrollerRect = scroller.getBoundingClientRect();
+    const rect = located.range.getBoundingClientRect();
+    if (rect.top < scrollerRect.top || rect.bottom > scrollerRect.bottom) {
+      const element =
+        located.range.startContainer.nodeType === Node.TEXT_NODE
+          ? located.range.startContainer.parentElement
+          : (located.range.startContainer as Element);
+      element?.scrollIntoView({ block: 'center' });
+    }
+  } else {
+    scroller
+      .querySelector<HTMLElement>(
+        `[data-review-card="${threadId}"], [data-testid="review-thread-${threadId}"]`,
+      )
+      ?.scrollIntoView({ block: 'center' });
   }
-  const scrollerRect = scroller.getBoundingClientRect();
-  const rect = located.range.getBoundingClientRect();
-  if (rect.top < scrollerRect.top || rect.bottom > scrollerRect.bottom) {
-    const element =
-      located.range.startContainer.nodeType === Node.TEXT_NODE
-        ? located.range.startContainer.parentElement
-        : (located.range.startContainer as Element);
-    element?.scrollIntoView({ block: 'center' });
-  }
-  scroller.querySelector<HTMLElement>(`[data-review-card="${commentId}"]`)?.focus();
-}
-
-async function closeComment(commentId: number) {
-  if (activeId.value === commentId) activeId.value = null;
   await nextTick();
-  scrollerEl.value?.querySelector<HTMLElement>(`[data-review-collapsed="${commentId}"]`)?.focus();
+  scroller.querySelector<HTMLElement>(`[data-review-card="${threadId}"]`)?.focus();
 }
 
-function navigateDraft(direction: number) {
-  const entries = draftEntries.value;
-  if (!entries.length) return;
-  const current = entries.findIndex((entry) => entry.comment.id === activeId.value);
-  const next = (current + direction + entries.length) % entries.length;
-  void focusComment(entries[next].comment.id);
-}
+// --- wayfinding -------------------------------------------------------------
 
-// --- draft mutation ---------------------------------------------------------
-
-async function saveOverallNote(): Promise<Review | null> {
-  if (summarySaveTimer) {
-    clearTimeout(summarySaveTimer);
-    summarySaveTimer = null;
+/** Every unresolved thread on the document — pending comments, delivered
+ *  comments, and delivered overall notes — in reading order: notes first,
+ *  then threads at their anchored blocks, then the unplaceable ones. */
+const wayfindingThreads = computed(() => {
+  const placements = new Map<number, WaypointPlacement>();
+  for (const [block, entries] of cardsByBlock.value) {
+    if (block < 0) continue;
+    for (const { thread } of entries) {
+      placements.set(thread.id, { pathBytes: props.artifactName, line: block });
+    }
   }
-  try {
-    return await draftController.flush();
-  } catch (error) {
-    trayError.value = mutationMessage(error);
-    return null;
-  }
+  return wayfindingOrder(reviews.value, [], placements);
+});
+
+const waypointIndex = ref(0);
+watch(
+  () => wayfindingThreads.value.length,
+  (count) => {
+    if (waypointIndex.value >= count) waypointIndex.value = Math.max(0, count - 1);
+  },
+);
+
+function onWayfindingMove(thread: ReviewThread, index: number) {
+  waypointIndex.value = index;
+  void focusComment(thread.id);
 }
 
-async function createPendingComment() {
+// --- composer: quick-send vs open review ------------------------------------
+
+// With no review in progress, a comment can go to the agent at once, as a
+// review of its own (`reviews.send` creates, fills, and submits in one
+// transaction). Once the caller has pending words on the document, new words
+// join that review and go with Submit review.
+function closeComposer() {
+  pending.value = null;
+  pendingRange = null;
+  pendingDraft.value = '';
+  composerError.value = '';
+}
+
+function cancelComposer() {
+  closeComposer();
+  locateCycle();
+}
+
+async function savePendingComment() {
   const text = pendingDraft.value.trim();
   if (!pending.value || !text || savingComment.value) return;
-  const pendingComment = pending.value;
+  const selection = pending.value;
   savingComment.value = true;
   composerError.value = '';
   try {
-    const updated = await draftController.command(async (current) => {
-      const review =
-        current ??
-        (await createReview(props.id, {
+    await tracked(async () => {
+      let review = ownReview.value;
+      if (!review) {
+        review = await createReview(props.id, {
           subject_kind: 'artifact',
           subject_key: props.artifactName,
-        }));
-      return addReviewComment(review.id, {
+        });
+        replaceReview(review);
+      }
+      const updated = await createReviewComment(review.id, {
         expected_revision: review.revision,
-        subject_version: pendingComment.subjectVersion,
-        anchor: { kind: 'document', ...pendingComment.anchor },
+        subject_version: selection.subjectVersion,
+        anchor: { kind: 'document', ...selection.anchor },
         body: text,
       });
+      replaceReview(updated);
+      activeId.value = updated.threads.at(-1)?.id ?? null;
     });
-    activeId.value = updated.threads.at(-1)?.id ?? null;
     closeComposer();
-    trayOpen.value = true;
     reviewNotice.value = 'Pending comment saved. Submit the review when your feedback is complete.';
     await nextTick();
     locateCycle();
@@ -647,27 +761,26 @@ async function createPendingComment() {
   }
 }
 
-// With no review in progress, a comment can go to the agent at once, as a
-// review of its own. Once a review is in progress, new comments join it and go
-// with Submit review.
 async function sendPendingComment() {
   const text = pendingDraft.value.trim();
-  if (!pending.value || !text || savingComment.value || draft.value) return;
-  const pendingComment = pending.value;
+  if (!pending.value || !text || savingComment.value) return;
+  if (pendingWords.value > 0) {
+    composerError.value = 'A review is already in progress — add this comment to it.';
+    return;
+  }
+  const selection = pending.value;
   savingComment.value = true;
   composerError.value = '';
   try {
-    const submitted = await draftController.freeze(async (current) => {
-      if (current) throw new Error('a review is in progress; add the comment to it');
-      const result = await sendReviewComment(props.id, {
+    const submitted = await tracked(() =>
+      sendArtifactComment(props.id, {
         subject_key: props.artifactName,
-        subject_version: pendingComment.subjectVersion,
-        anchor: pendingComment.anchor,
+        subject_version: selection.subjectVersion,
+        anchor: selection.anchor,
         body: text,
-      });
-      replaceReview(result);
-      return { draft: null, result };
-    });
+      }),
+    );
+    replaceReview(submitted);
     activeId.value = submitted.threads.at(-1)?.id ?? null;
     closeComposer();
     reviewNotice.value =
@@ -677,83 +790,31 @@ async function sendPendingComment() {
     await nextTick();
     locateCycle();
   } catch (e) {
-    composerError.value = mutationMessage(e);
-    // Another tab may have started a review; show it in the tray.
-    await loadReviews();
+    if (e instanceof ApiError && e.status === 409) {
+      // A review opened between the selection and the send (this tab's
+      // autosaved note, or another tab's words): join it instead.
+      composerError.value = 'A review is in progress — add this comment to it instead.';
+      await loadReviews();
+    } else {
+      composerError.value = mutationMessage(e);
+    }
   } finally {
     savingComment.value = false;
   }
 }
 
-function closeComposer() {
-  pending.value = null;
-  pendingRange = null;
-  pendingDraft.value = '';
-}
+// --- re-anchor --------------------------------------------------------------
 
-function cancelPendingComment() {
-  closeComposer();
-  locateCycle();
-  void nextTick(() => reviewTrayRef.value?.focusToggle());
-}
-
-async function editComment(payload: { commentId: number; body: string }) {
-  if (!draft.value) return;
-  commentErrors.value[payload.commentId] = '';
-  try {
-    await draftController.command(async (current) => {
-      if (!current) throw new Error('review draft is no longer available');
-      return updateReviewComment(current.id, payload.commentId, {
-        expected_revision: current.revision,
-        body: payload.body,
-      });
-    });
-    reviewNotice.value = 'Pending comment updated.';
-  } catch (e) {
-    setCommentMutationError(payload.commentId, e);
+function toggleReanchor(threadId: number) {
+  if (reanchorCommentId.value === threadId) {
+    cancelReanchor();
+    return;
   }
-}
-
-async function removeComment(commentId: number) {
-  if (!draft.value) return;
-  commentErrors.value[commentId] = '';
-  try {
-    await draftController.command(async (current) => {
-      if (!current) throw new Error('review draft is no longer available');
-      return deleteReviewComment(current.id, commentId, current.revision);
-    });
-    if (activeId.value === commentId) activeId.value = null;
-    if (reanchorCommentId.value === commentId) reanchorCommentId.value = null;
-    reviewNotice.value = 'Pending comment deleted.';
-    await nextTick();
-    locateCycle();
-    reviewTrayRef.value?.focusToggle();
-  } catch (e) {
-    throw new Error(setCommentMutationError(commentId, e));
-  }
-}
-
-async function setResolution(review: Review, commentId: number, resolved: boolean) {
-  commentErrors.value[commentId] = '';
-  try {
-    if (review.legacy) {
-      if (!resolved) return;
-      await resolveThread(props.id, props.artifactName, -review.id);
-      await loadReviews();
-    } else {
-      const updated = await setReviewCommentResolution(review.id, commentId, resolved);
-      replaceReview(updated);
-    }
-    reviewNotice.value = resolved ? 'Review comment resolved.' : 'Review comment reopened.';
-  } catch (e) {
-    setCommentMutationError(commentId, e);
-  }
-}
-
-function beginReanchor(commentId: number) {
-  reanchorCommentId.value = commentId;
-  activeId.value = commentId;
-  reviewNotice.value = 'Select replacement text in the artifact.';
+  reanchorCommentId.value = threadId;
+  activeId.value = threadId;
+  openThread(threadId);
+  commentErrors.value[threadId] = '';
+  reviewNotice.value = 'Select replacement text in the document, then choose Re-anchor selection.';
 }
 
 function cancelReanchor() {
@@ -762,169 +823,63 @@ function cancelReanchor() {
   reviewNotice.value = 'Re-anchor cancelled.';
 }
 
-async function discardDraft() {
-  if (!draft.value || discarding.value) return;
-  discarding.value = true;
-  trayError.value = '';
-  try {
-    const reviewId = await draftController.freeze(async (current) => {
-      if (!current) throw new Error('review draft is no longer available');
-      await discardReview(current.id, current.revision);
-      return { draft: null, result: current.id };
-    });
-    reviews.value = reviews.value.filter((review) => review.id !== reviewId);
-    activeId.value = null;
-    editingCommentId.value = null;
-    reanchorCommentId.value = null;
-    overallNote.value = '';
-    summaryDirty.value = false;
-    acknowledgeOutdated.value = false;
-    trayOpen.value = false;
-    reviewNotice.value = 'Draft review discarded.';
-    await nextTick();
-    locateCycle();
-    reviewTrayRef.value?.focusToggle();
-  } catch (e) {
-    const message = mutationMessage(e);
-    trayError.value = message;
-    throw new Error(message);
-  } finally {
-    discarding.value = false;
-  }
+// --- tray events ------------------------------------------------------------
+
+function onTraySubmitted(review: Review) {
+  reviewNotice.value =
+    review.rounds.at(-1)?.delivery_state === 'delivered'
+      ? 'Review submitted to the conversation.'
+      : 'Review submitted and queued for the conversation.';
 }
 
-async function submitDraft() {
-  if (!draft.value || submitting.value) return;
-  if (!(await focusUnsavedComment('submitting the review'))) return;
-  submitting.value = true;
-  trayError.value = '';
-  try {
-    const submitted = await draftController.freeze(async (current) => {
-      if (!current) throw new Error('review draft is no longer available');
-      const result = await submitReview(current.id, current.revision);
-      replaceReview(result);
-      return { draft: null, result };
-    });
-    activeId.value = null;
-    reanchorCommentId.value = null;
-    overallNote.value = '';
-    summaryDirty.value = false;
-    acknowledgeOutdated.value = false;
-    reviewNotice.value =
-      submitted.rounds.at(-1)?.delivery_state === 'delivered'
-        ? 'Review submitted to the conversation.'
-        : 'Review submitted and queued for the conversation.';
-    await nextTick();
-    locateCycle();
-  } catch (e) {
-    trayError.value = mutationMessage(e);
-  } finally {
-    submitting.value = false;
-  }
+function onTrayDiscarded() {
+  reviewNotice.value = 'Pending words discarded.';
+  void loadReviews();
 }
 
-async function retryDelivery(review: Review) {
-  deliveryErrors.value[review.id] = '';
-  const failed = review.rounds.filter((round) => round.delivery_state === 'failed').at(-1);
-  if (!failed) return;
-  try {
-    const updated = await retryReviewRound(review.id, failed.id);
-    replaceReview(updated);
-    reviewNotice.value =
-      updated.rounds.at(-1)?.delivery_state === 'delivered'
-        ? 'Review delivered to the conversation.'
-        : 'Review delivery retry queued.';
-  } catch (e) {
-    deliveryErrors.value[review.id] = (e as Error).message;
-  }
-}
+// --- layout swap barrier ----------------------------------------------------
 
-// --- SSE forwarding ---------------------------------------------------------
-
-async function onCommentEvent(
-  kind: string,
-  data: { artifact?: string; subject_key?: string; session_id?: string },
-): Promise<void> {
-  if (data.artifact && data.artifact !== props.artifactName) return;
-  if (data.session_id && data.session_id !== props.id) return;
-  if (
-    ![
-      'comment_added',
-      'comment_resolved',
-      'review_submitted',
-      'review_delivery',
-      'review_comment_resolved',
-    ].includes(kind)
-  ) {
-    return;
-  }
-  await loadReviews();
-}
-
-async function focusUnsavedComment(action: string): Promise<boolean> {
-  if (pending.value) {
-    composerError.value = `Add or cancel this pending comment before ${action}.`;
-    await nextTick();
-    containerEl.value
-      ?.querySelector<HTMLTextAreaElement>('[data-testid="review-comment-composer"] textarea')
-      ?.focus();
-    return false;
-  }
-  const commentId = editingCommentId.value;
-  if (commentId != null && !allEntries.value.some((entry) => entry.comment.id === commentId)) {
-    editingCommentId.value = null;
-  } else if (commentId != null) {
-    commentErrors.value[commentId] = `Save or cancel this comment edit before ${action}.`;
-    await nextTick();
-    containerEl.value
-      ?.querySelector<HTMLTextAreaElement>('[data-testid="review-comment-edit"]')
-      ?.focus();
-    return false;
-  }
-  return true;
+// One parent-owned mutation in flight at a time (comment save, quick send,
+// re-anchor); a layout swap waits for it so the swap never orphans a request
+// whose result this surface still wants to install.
+let inFlight: Promise<unknown> | null = null;
+function tracked<T>(fn: () => Promise<T>): Promise<T> {
+  const run: Promise<T> = fn().finally(() => {
+    if (inFlight === run) inFlight = null;
+  });
+  inFlight = run;
+  return run;
 }
 
 async function prepareLayoutSwap(): Promise<boolean> {
   layoutDepth += 1;
   if (layoutDepth > 1) return true; // nested under a swap already in charge
-  if (!(await focusUnsavedComment('changing the layout'))) {
+  if (pending.value) {
+    composerError.value = 'Add or cancel this pending comment before changing the layout.';
+    await nextTick();
+    focusComposer();
     layoutDepth -= 1;
     return false;
   }
   const active = document.activeElement;
   layoutReturnFocus =
     active instanceof HTMLElement && containerEl.value?.contains(active) ? active : null;
-  // Blur synchronously so any blur-owned save enters the controller queue
-  // before the barrier. No user event can interleave before the surface turns
-  // inert and the controller freezes below.
+  // Blur synchronously so any blur-owned save (the tray's note composer) is
+  // issued before the surface turns inert; the request outlives the swap.
   layoutReturnFocus?.blur();
-  if (summarySaveTimer) {
-    clearTimeout(summarySaveTimer);
-    summarySaveTimer = null;
-  }
   layoutBusy.value = true;
   try {
-    releaseLayoutBarrier = await draftController.barrier();
+    if (inFlight) await inFlight; // the mutation's own path surfaces failures
+  } finally {
     persistScroll();
-    return true;
-  } catch (error) {
-    trayError.value = mutationMessage(error);
-    layoutDepth -= 1;
-    layoutBusy.value = false;
-    const restore = layoutReturnFocus;
-    layoutReturnFocus = null;
-    await nextTick();
-    if (restore?.isConnected) restore.focus();
-    return false;
   }
+  return true;
 }
 
 function finishLayoutSwap() {
   if (layoutDepth === 0) return;
   layoutDepth -= 1;
   if (layoutDepth > 0) return; // an outer swap still owns the freeze
-  releaseLayoutBarrier?.();
-  releaseLayoutBarrier = null;
   layoutBusy.value = false;
   layoutReturnFocus = null;
 }
@@ -934,8 +889,10 @@ defineExpose({ onCommentEvent, prepareLayoutSwap, finishLayoutSwap });
 // --- lifecycle --------------------------------------------------------------
 
 function refreshPrivateDraft() {
-  if (document.visibilityState === 'visible') void loadReviews();
+  if (document.visibilityState === 'visible') scheduleRefresh();
 }
+
+let eventsHandle: SessionEventsHandle | null = null;
 
 onMounted(() => {
   activeScrollKey = scrollKey();
@@ -944,16 +901,28 @@ onMounted(() => {
   document.addEventListener('mousedown', onDocMouseDown, true);
   document.addEventListener('visibilitychange', refreshPrivateDraft);
   window.addEventListener('focus', refreshPrivateDraft);
+  // Live freshness over the multiplexed per-session stream (§10): review
+  // activity from anywhere re-snapshots this surface, and every (re)connect
+  // re-snapshots too because the stream is live-only.
+  eventsHandle = openSessionEvents(props.id);
+  for (const kind of REVIEW_EVENT_KINDS) eventsHandle.on(kind, onReviewEvent);
+  eventsHandle.on('artifact_written', onArtifactWritten);
+  eventsHandle.onOpen(() => scheduleRefresh());
   void loadReviews();
 });
 
 onBeforeUnmount(() => {
   persistScroll();
-  if (summarySaveTimer) clearTimeout(summarySaveTimer);
+  if (refreshTimer) {
+    clearTimeout(refreshTimer);
+    refreshTimer = null;
+  }
   document.removeEventListener('selectionchange', onSelectionChange);
   document.removeEventListener('mousedown', onDocMouseDown, true);
   document.removeEventListener('visibilitychange', refreshPrivateDraft);
   window.removeEventListener('focus', refreshPrivateDraft);
+  eventsHandle?.close();
+  eventsHandle = null;
   clearHighlights();
 });
 
@@ -966,35 +935,87 @@ function stop<T extends Event>(fn: () => void) {
   };
 }
 
-function renderCard(entry: ReviewEntry): VNode {
+function renderCard(entry: ThreadEntry, unplaced = false): VNode {
+  const thread = entry.thread;
+  const children: VNode[] = [
+    h(ReviewThreadCard, {
+      review: entry.review,
+      thread,
+      operator: operator.value,
+      reanchoring: reanchorCommentId.value === thread.id,
+      error: commentErrors.value[thread.id] ?? '',
+      onUpdated: replaceReview,
+      onClose: (threadId: number) => void closeThread(threadId),
+      onReanchor: toggleReanchor,
+    }),
+  ];
+  // A quote that vanished from the rendered revision without the server
+  // flagging it stale (an older revision is on screen) still needs the
+  // re-anchor remedy; the card offers it only for server-stale threads.
+  if (
+    unplaced &&
+    thread.round_id === null &&
+    !thread.is_stale &&
+    entry.review.created_by === operator.value
+  ) {
+    children.push(
+      h(
+        'button',
+        {
+          type: 'button',
+          class: 'btn-secondary mt-1 px-2 py-1 text-2xs',
+          'data-testid': `review-thread-${thread.id}-reanchor`,
+          onClick: (event: Event) => {
+            event.stopPropagation();
+            toggleReanchor(thread.id);
+          },
+        },
+        'Re-anchor by selection',
+      ),
+    );
+  }
   return h(
     'div',
-    { [COMMENT_UI_ATTR]: '', key: `review-${entry.review.id}-${entry.comment.id}` },
-    h(ReviewCommentCard, {
-      review: entry.review,
-      comment: entry.comment,
-      active: entry.comment.id === activeId.value,
-      reanchoring: entry.comment.id === reanchorCommentId.value,
-      error: commentErrors.value[entry.comment.id] ?? '',
-      deleteAction: removeComment,
-      onFocus: focusComment,
-      onClose: closeComment,
-      onEdit: editComment,
-      onReanchor: beginReanchor,
-      onCancelReanchor: cancelReanchor,
-      onEditing: (payload: { commentId: number; editing: boolean }) => {
-        if (payload.editing) editingCommentId.value = payload.commentId;
-        else if (editingCommentId.value === payload.commentId) editingCommentId.value = null;
-        if (!payload.editing) commentErrors.value[payload.commentId] = '';
+    {
+      [COMMENT_UI_ATTR]: '',
+      key: `review-${entry.review.id}-${thread.id}`,
+      'data-review-card': String(thread.id),
+      tabindex: '-1',
+      class: 'rounded focus:outline-none focus-visible:ring-1 focus-visible:ring-accent',
+    },
+    children,
+  );
+}
+
+/** One count marker per anchored spot (§7): the folded threads and their
+ *  loudest state; one click unfolds them all. */
+function renderFoldedMarker(markerKey: string, folded: ThreadEntry[]): VNode {
+  const state = loudestMarkerState(folded.map((entry) => entry.thread));
+  const label = `${folded.length} folded thread${folded.length > 1 ? 's' : ''} · ${state}`;
+  return h(
+    'button',
+    {
+      type: 'button',
+      key: `folded-${markerKey}`,
+      [COMMENT_UI_ATTR]: '',
+      class:
+        'my-1 flex w-full items-center gap-2 rounded border border-line bg-surface px-2 py-1 text-left text-2xs text-muted hover:border-accent',
+      'data-testid': 'review-folded-threads',
+      'data-folded-key': markerKey,
+      'data-review-collapsed': String(folded[0]?.thread.id ?? ''),
+      onClick: (event: Event) => {
+        event.stopPropagation();
+        const next = new Set(openThreadIds.value);
+        for (const entry of folded) next.add(entry.thread.id);
+        openThreadIds.value = next;
       },
-      onResolution: (commentId: number, resolved: boolean) =>
-        setResolution(entry.review, commentId, resolved),
-    }),
+    },
+    label,
   );
 }
 
 function renderComposer(): VNode {
-  const reviewing = draft.value !== null;
+  const reviewing = pendingWords.value > 0;
   const actions = reviewing
     ? [
         h(
@@ -1003,7 +1024,7 @@ function renderComposer(): VNode {
             type: 'button',
             class: 'btn-primary px-2 py-1 text-2xs',
             disabled: savingComment.value,
-            onClick: stop(() => void createPendingComment()),
+            onClick: stop(() => void savePendingComment()),
           },
           savingComment.value ? 'Saving…' : 'Add to review',
         ),
@@ -1027,11 +1048,30 @@ function renderComposer(): VNode {
             class: 'btn-secondary px-2 py-1 text-2xs',
             title: 'Keep this comment pending, and send it with the review',
             disabled: savingComment.value,
-            onClick: stop(() => void createPendingComment()),
+            onClick: stop(() => void savePendingComment()),
           },
           'Start a review',
         ),
       ];
+  const cancel =
+    pendingDraft.value.trim() === ''
+      ? h(
+          'button',
+          {
+            type: 'button',
+            class: 'btn-secondary px-2 py-1 text-2xs',
+            disabled: savingComment.value,
+            onClick: stop(cancelComposer),
+          },
+          'Cancel',
+        )
+      : h(InlineConfirm, {
+          label: 'Cancel',
+          message: 'Discard the unsaved comment text?',
+          confirmLabel: 'Discard',
+          danger: true,
+          onConfirm: cancelComposer,
+        });
   return h(
     'div',
     {
@@ -1053,34 +1093,24 @@ function renderComposer(): VNode {
         placeholder: 'Leave feedback for this selection…',
         class:
           'w-full resize-y rounded border border-line bg-input p-1.5 text-xs text-fg outline-none focus:border-accent',
+        'data-testid': 'review-composer-textarea',
         onInput: (event: Event) => {
           pendingDraft.value = (event.target as HTMLTextAreaElement).value;
         },
         onKeydown: (event: KeyboardEvent) => {
           if (event.key === 'Escape') {
             event.preventDefault();
-            cancelPendingComment();
+            if (pendingDraft.value.trim() === '') cancelComposer();
           }
           if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
             event.preventDefault();
-            void (reviewing ? createPendingComment() : sendPendingComment());
+            void (reviewing ? savePendingComment() : sendPendingComment());
           }
         },
         onClick: (event: Event) => event.stopPropagation(),
         onMousedown: (event: Event) => event.stopPropagation(),
       }),
-      h('div', { class: 'mt-1.5 flex items-center gap-1.5' }, [
-        ...actions,
-        h(
-          'button',
-          {
-            type: 'button',
-            class: 'btn-secondary px-2 py-1 text-2xs',
-            onClick: stop(cancelPendingComment),
-          },
-          'Cancel',
-        ),
-      ]),
+      h('div', { class: 'mt-1.5 flex flex-wrap items-center gap-1.5' }, [...actions, cancel]),
       composerError.value
         ? h(
             'p',
@@ -1095,43 +1125,62 @@ function renderComposer(): VNode {
   );
 }
 
+/** Unplaceable anchors persist here (§4.2): never deleted, never hidden. */
+function renderStaleSection(): VNode {
+  const open: ThreadEntry[] = [];
+  const folded: ThreadEntry[] = [];
+  for (const entry of orphaned.value) {
+    (openThreadIds.value.has(entry.thread.id) ? open : folded).push(entry);
+  }
+  return h(
+    'section',
+    {
+      key: 'stale-review-anchors',
+      [COMMENT_UI_ATTR]: '',
+      class: 'my-4 border-t border-line pt-3',
+      'data-testid': 'review-stale-anchors',
+    },
+    [
+      h('h3', { class: 'mb-1 text-xs font-semibold text-block' }, [
+        `Stale anchors (${orphaned.value.length})`,
+      ]),
+      h(
+        'p',
+        { class: 'mb-2 text-2xs text-muted' },
+        'The quoted text is no longer in this revision. Re-anchor a comment by selecting replacement text in the document.',
+      ),
+      ...open.map((entry) => renderCard(entry, true)),
+      folded.length ? renderFoldedMarker('stale', folded) : null,
+    ],
+  );
+}
+
 const DocBody = () => {
   const renderContext = ctx.value;
   if (!renderContext) return null;
   const blocks = renderTokens(tokens.value, renderContext);
   const output: (VNode | string)[] = [];
   const placed = new Set<number>();
+  const renderBlockThreads = (entries: ThreadEntry[], markerKey: string) => {
+    const open: ThreadEntry[] = [];
+    const folded: ThreadEntry[] = [];
+    for (const entry of entries) {
+      (openThreadIds.value.has(entry.thread.id) ? open : folded).push(entry);
+    }
+    for (const entry of open) output.push(renderCard(entry));
+    if (folded.length) output.push(renderFoldedMarker(markerKey, folded));
+  };
   blocks.forEach((block, index) => {
     output.push(isVNode(block) ? block : String(block));
-    for (const entry of cardsByBlock.value.get(index) ?? []) output.push(renderCard(entry));
+    renderBlockThreads(cardsByBlock.value.get(index) ?? [], `block-${index}`);
     if (pending.value && pendingBlock.value === index) output.push(renderComposer());
     placed.add(index);
   });
   for (const [block, entries] of cardsByBlock.value) {
-    if (!placed.has(block)) for (const entry of entries) output.push(renderCard(entry));
+    if (!placed.has(block)) renderBlockThreads(entries, `block-${block}`);
   }
   if (pending.value && !placed.has(pendingBlock.value)) output.push(renderComposer());
-  if (orphaned.value.length) {
-    output.push(
-      h(
-        'section',
-        {
-          key: 'stale-review-anchors',
-          [COMMENT_UI_ATTR]: '',
-          class: 'my-4 border-t border-line pt-3',
-          'data-testid': 'review-stale-anchors',
-        },
-        [
-          h(
-            'h3',
-            { class: 'mb-2 text-xs font-semibold text-block' },
-            `Stale anchors (${orphaned.value.length})`,
-          ),
-          ...orphaned.value.map(renderCard),
-        ],
-      ),
-    );
-  }
+  if (orphaned.value.length) output.push(renderStaleSection());
   return output;
 };
 </script>
@@ -1170,6 +1219,25 @@ const DocBody = () => {
       >
         {{ reviewError }}
       </p>
+
+      <!-- The review surface's top: delivered overall notes in delivery
+           order, then the scope-agnostic submission tray with the single
+           overall-note composer. -->
+      <div class="mx-auto max-w-3xl px-6 pt-4">
+        <ReviewNoteHistory :reviews="reviews" :operator="operator" @updated="replaceReview" />
+        <ReviewSubmissionTray
+          class="mb-2 mt-2"
+          :review="ownReview"
+          :session-id="id"
+          :subject="reviewSubject"
+          :unsaved-composer-count="pending && pendingDraft.trim() !== '' ? 1 : 0"
+          @updated="replaceReview"
+          @discarded="onTrayDiscarded"
+          @submitted="onTraySubmitted"
+          @focus-comment="(thread: ReviewThread) => void focusComment(thread.id)"
+        />
+      </div>
+
       <article
         ref="body"
         class="markdown-body mx-auto max-w-3xl px-6 pb-32 pt-5"
@@ -1201,29 +1269,10 @@ const DocBody = () => {
       {{ reanchorCommentId == null ? '＋ Add comment' : '↪ Re-anchor selection' }}
     </button>
 
-    <ReviewTray
-      ref="reviewTrayRef"
-      :reviews="reviews"
-      :draft="draft"
-      :open="trayOpen"
-      :overall-note="overallNote"
-      :summary-saving="summarySaving"
-      :acknowledge-outdated="acknowledgeOutdated"
-      :error="trayError"
-      :layout-busy="layoutBusy"
-      :submitting="submitting"
-      :discarding="discarding"
-      :delivery-errors="deliveryErrors"
-      subject-label="artifact"
-      :discard-action="discardDraft"
-      @update:open="trayOpen = $event"
-      @update:overall-note="editOverallValue"
-      @update:acknowledge-outdated="acknowledgeOutdated = $event"
-      @navigate="navigateDraft"
-      @focus-comment="focusComment"
-      @save-overall="saveOverallNote"
-      @submit="submitDraft"
-      @retry="retryDelivery"
+    <ReviewWayfindingPill
+      :threads="wayfindingThreads"
+      :index="waypointIndex"
+      @move="onWayfindingMove"
     />
 
     <div
