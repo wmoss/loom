@@ -210,6 +210,43 @@ pub struct Review {
     pub pending_note: String,
     pub created_at: String,
     pub updated_at: String,
+    /// Submitted rounds, oldest first. Attached by [`get_detail`] and
+    /// friends; empty on rows straight off the envelope table.
+    #[sqlx(skip)]
+    pub rounds: Vec<ReviewRound>,
+    /// Threads (comments and delivered overall notes), oldest first.
+    #[sqlx(skip)]
+    pub threads: Vec<ReviewThread>,
+    /// Every reply, oldest first.
+    #[sqlx(skip)]
+    pub replies: Vec<ReviewReply>,
+}
+
+impl Review {
+    /// The review exactly as `viewer` may see it.
+    ///
+    /// The creator (`Some(created_by)`) sees everything: the pending note,
+    /// pending threads, and pending reviewer replies. Anyone else — a peer
+    /// operator, or the reviewed session (`None`) — sees only submitted
+    /// history: a never-submitted draft is invisible outright, and on an open
+    /// review the pending words are stripped while delivered threads, session
+    /// replies, and delivered reviewer replies stay.
+    pub fn for_viewer(&self, viewer: Option<&str>) -> Option<Review> {
+        if viewer == Some(self.created_by.as_str()) {
+            return Some(self.clone());
+        }
+        if self.rounds.is_empty() {
+            // A private unsubmitted draft is no one else's business.
+            return None;
+        }
+        let mut visible = self.clone();
+        visible.pending_note = String::new();
+        visible.threads.retain(|thread| thread.round_id.is_some());
+        visible
+            .replies
+            .retain(|reply| reply.round_id.is_some() || reply.author_role == ROLE_SESSION);
+        Some(visible)
+    }
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -286,6 +323,15 @@ pub struct RoundDeliveryLease {
     pub token: String,
 }
 
+/// A new review envelope's subject identity.
+///
+/// One envelope per `(created_by, session_id, subject_kind, subject_id)` is
+/// the whole invariant: scopes are lenses over a subject, never separate
+/// conversations. For `changes` reviews the subject identity is the branch —
+/// pass `branch_id` as `subject_id` — so words drafted under the `all`,
+/// `commit:<sha>`, and `unstaged` scopes all compose onto that single
+/// envelope; each thread records the scope it was written in. For `artifact`
+/// reviews the identity is the artifact id.
 #[derive(Debug, Clone)]
 pub struct NewReview<'a> {
     pub repo_root: &'a str,
@@ -629,6 +675,52 @@ pub async fn rounds(db: &Db, review_id: i64) -> Result<Vec<ReviewRound>> {
     rounds_in(db, review_id).await
 }
 
+/// One review with its rounds, threads, and replies attached — the full
+/// material a viewer projection ([`Review::for_viewer`]) or a DTO is built
+/// from.
+pub async fn get_detail(db: &Db, id: i64) -> Result<Option<Review>> {
+    let Some(review) = review_in(db, id).await? else {
+        return Ok(None);
+    };
+    Ok(Some(attach_detail(db, review).await?))
+}
+
+async fn attach_detail(db: &Db, mut review: Review) -> Result<Review> {
+    review.rounds = rounds_in(db, review.id).await?;
+    review.threads = threads_in(db, review.id).await?;
+    review.replies = replies_in(db, review.id).await?;
+    Ok(review)
+}
+
+/// One review as `viewer` may see it: the full detail for the creator, only
+/// submitted history for anyone else, and nothing for a peer or the session
+/// while the review is still a private draft. Pass `None` for the reviewed
+/// session itself.
+pub async fn get_visible(db: &Db, id: i64, viewer: Option<&str>) -> Result<Option<Review>> {
+    let Some(review) = get_detail(db, id).await? else {
+        return Ok(None);
+    };
+    Ok(review.for_viewer(viewer))
+}
+
+/// Every review on one subject as `viewer` may see it, oldest first. Draft
+/// envelopes invisible to the viewer are omitted entirely.
+pub async fn list_visible(
+    db: &Db,
+    session_id: &str,
+    subject_kind: &str,
+    subject_id: &str,
+    viewer: Option<&str>,
+) -> Result<Vec<Review>> {
+    let mut visible = Vec::new();
+    for review in list_for_subject(db, session_id, subject_kind, subject_id).await? {
+        if let Some(review) = attach_detail(db, review).await?.for_viewer(viewer) {
+            visible.push(review);
+        }
+    }
+    Ok(visible)
+}
+
 pub async fn threads(db: &Db, review_id: i64) -> Result<Vec<ReviewThread>> {
     threads_in(db, review_id).await
 }
@@ -776,6 +868,13 @@ pub async fn update_comment(
     }
     if let Some(anchor) = patch.anchor {
         validate_anchor(anchor)?;
+        if anchor.kind() != current.kind {
+            bail!(
+                "an anchor of kind {} cannot replace a {} comment",
+                anchor.kind(),
+                current.kind
+            );
+        }
     }
     if let Some(body) = patch.body {
         let body = body.trim();
@@ -784,13 +883,14 @@ pub async fn update_comment(
         }
         validate_bounded(body, "comment body", MAX_BODY_BYTES)?;
     }
-    for (value, label) in [
-        (patch.subject_version, "comment subject version"),
-        (patch.snapshot_label, "comment snapshot label"),
-    ] {
-        if let Some(value) = value {
-            validate_bounded(value, label, MAX_LABEL_BYTES)?;
+    if let Some(subject_version) = patch.subject_version {
+        if subject_version.trim().is_empty() {
+            bail!("a non-empty subject version is required");
         }
+        validate_bounded(subject_version, "comment subject version", MAX_LABEL_BYTES)?;
+    }
+    if let Some(snapshot_label) = patch.snapshot_label {
+        validate_bounded(snapshot_label, "comment snapshot label", MAX_LABEL_BYTES)?;
     }
     let anchor_json = match patch.anchor {
         Some(anchor) => anchor.json()?,
@@ -1166,10 +1266,14 @@ async fn submit_in(
     .await?;
 
     // The note becomes its own `overall` thread now, so it inherits replies,
-    // resolution, and reply-by-id exactly like any other thread.
+    // resolution, and reply-by-id exactly like any other thread — and counts
+    // against the same per-review thread ceiling.
     let note = if pending_note.is_empty() {
         None
     } else {
+        if all_threads.len() >= MAX_COMMENTS_PER_REVIEW as usize {
+            bail!("a review may contain at most {MAX_COMMENTS_PER_REVIEW} threads");
+        }
         let inserted = insert_thread(
             &mut **tx,
             review_id,
@@ -1345,6 +1449,13 @@ pub async fn send_comment(
     if has_pending_words(&mut *tx, &review).await? {
         return Err(anyhow!(ReviewInProgress));
     }
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM review_threads WHERE review_id = ?")
+        .bind(review.id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if count >= MAX_COMMENTS_PER_REVIEW {
+        bail!("a review may contain at most {MAX_COMMENTS_PER_REVIEW} threads");
+    }
     let now = now_iso();
     insert_thread(
         &mut *tx,
@@ -1430,15 +1541,19 @@ pub async fn discard(
 // ---------------------------------------------------------------------------
 
 /// Rounds due for delivery, strictly FIFO per review: a round is ready only
-/// when no earlier round of the same review is still undelivered.
+/// when no earlier round of the same review is still undelivered. A delivery
+/// lease that expired without a verdict (its holder crashed mid-flight) puts
+/// the round back on the ready list so a wedged `delivering` state can never
+/// starve it — or every later round — forever.
 pub async fn ready_rounds(db: &Db, limit: i64) -> Result<Vec<ReviewRound>> {
+    let now = now_iso();
     Ok(sqlx::query_as::<_, ReviewRound>(
         "SELECT r.id, r.review_id, r.round_number, r.delivery_key, r.subject_version,
                 r.message, r.delivery_state, r.delivery_error, r.attempts,
                 r.next_attempt_at, r.lease_token, r.lease_expires_at, r.created_at, r.delivered_at
          FROM review_rounds r
-         WHERE r.delivery_state IN ('queued', 'retrying')
-           AND r.next_attempt_at <= ?
+         WHERE ((r.delivery_state IN ('queued', 'retrying') AND r.next_attempt_at <= ?)
+                OR (r.delivery_state = 'delivering' AND r.lease_expires_at <= ?))
            AND NOT EXISTS (
                SELECT 1 FROM review_rounds prev
                WHERE prev.review_id = r.review_id
@@ -1448,7 +1563,8 @@ pub async fn ready_rounds(db: &Db, limit: i64) -> Result<Vec<ReviewRound>> {
          ORDER BY r.created_at, r.id
          LIMIT ?",
     )
-    .bind(now_iso())
+    .bind(&now)
+    .bind(&now)
     .bind(limit)
     .fetch_all(db)
     .await?)
@@ -1567,7 +1683,9 @@ fn backoff_secs(attempts: i64) -> i64 {
     (15i64).saturating_mul(1i64 << shift).min(3600)
 }
 
-/// Reset a `failed` round to `queued` for an immediate retry.
+/// Reset a `failed` round to `queued` for an immediate retry. The attempt
+/// budget starts fresh: the failures that parked the round were already
+/// surfaced, and the retry deserves the full backoff runway again.
 pub async fn retry_round_delivery(db: &Db, round_id: i64) -> Result<()> {
     let mut tx = crate::db::begin_immediate(db).await?;
     let failed: bool = sqlx::query_scalar(
@@ -1582,8 +1700,8 @@ pub async fn retry_round_delivery(db: &Db, round_id: i64) -> Result<()> {
     }
     sqlx::query(
         "UPDATE review_rounds
-         SET delivery_state = 'queued', next_attempt_at = ?, delivery_error = NULL,
-             lease_token = NULL, lease_expires_at = NULL
+         SET delivery_state = 'queued', attempts = 0, next_attempt_at = ?,
+             delivery_error = NULL, lease_token = NULL, lease_expires_at = NULL
          WHERE id = ?",
     )
     .bind(now_iso())
@@ -1805,13 +1923,15 @@ mod tests {
         crate::db::connect_in_memory().await.unwrap()
     }
 
+    /// A change-set review's subject identity is the branch itself — scopes
+    /// are lenses, never separate conversations.
     fn new_review<'a>(branch_id: &'a str, created_by: &'a str) -> NewReview<'a> {
         NewReview {
             repo_root: "/repo",
             branch_id,
             session_id: "session-1",
             subject_kind: "changes",
-            subject_id: "all",
+            subject_id: branch_id,
             subject_key: "changes",
             subject_label: "All changes",
             created_by,
@@ -1927,17 +2047,48 @@ mod tests {
         let peer = envelope(&db, &branch.id, "bob").await;
         assert_ne!(peer.id, first.id, "a peer gets their own envelope");
 
-        let mut other_subject = new_review(&branch.id, "alice");
-        other_subject = NewReview {
-            subject_id: "commit:9f8e7d6",
-            subject_key: "changes",
-            subject_label: "All changes",
-            ..other_subject
-        };
-        let other = get_or_create(&db, &other_subject).await.unwrap();
-        assert_ne!(other.id, first.id);
+        // Words drafted under every scope — all changes, one commit, unstaged —
+        // compose onto the branch's single envelope; the scope is recorded on
+        // each thread, never on the subject identity.
+        let mut review = first.clone();
+        for scope in ["all", "commit:9f8e7d6", "unstaged"] {
+            let anchor = change_anchor("src/main.rs", 1, 2);
+            review = add_comment(
+                &db,
+                review.id,
+                "alice",
+                review.revision,
+                &NewThread {
+                    scope,
+                    ..change_thread("scoped word", &anchor)
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let scoped = threads(&db, first.id).await.unwrap();
+        assert_eq!(scoped.len(), 3);
+        assert_eq!(
+            scoped.iter().map(|t| t.scope.as_str()).collect::<Vec<_>>(),
+            ["all", "commit:9f8e7d6", "unstaged"]
+        );
+        assert_eq!(
+            envelope(&db, &branch.id, "alice").await.id,
+            first.id,
+            "scopes never multiply envelopes"
+        );
 
-        let listed = list_for_subject(&db, "session-1", "changes", "all")
+        // A genuinely different subject — another branch — is a new envelope.
+        let other_branch = branch::upsert(&db, "/repo", "weaver/other", "main")
+            .await
+            .unwrap();
+        let other = get_or_create(&db, &new_review(&other_branch.id, "alice"))
+            .await
+            .unwrap();
+        assert_ne!(other.id, first.id);
+        assert_eq!(other.subject_id, other_branch.id);
+
+        let listed = list_for_subject(&db, "session-1", "changes", &branch.id)
             .await
             .unwrap();
         assert_eq!(listed.len(), 2);
@@ -2534,6 +2685,239 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn draft_privacy_is_enforced_at_the_domain_layer() {
+        let db = db().await;
+        let branch = branch::upsert(&db, "/repo", "weaver/privacy", "main")
+            .await
+            .unwrap();
+        let review = envelope(&db, &branch.id, "alice").await;
+        let review = add_change(&db, &review, "pending one").await;
+        let review = update_note(&db, review.id, "alice", review.revision, "secret note")
+            .await
+            .unwrap();
+
+        // Pre-round-1: the draft is the creator's alone. A peer human and
+        // the reviewed session (viewer None) see nothing at all.
+        let detail = get_detail(&db, review.id).await.unwrap().unwrap();
+        assert_eq!(detail.threads.len(), 1);
+        assert_eq!(detail.pending_note, "secret note");
+        let creator_view = detail.for_viewer(Some("alice")).unwrap();
+        assert_eq!(creator_view.pending_note, "secret note");
+        assert_eq!(creator_view.threads.len(), 1);
+        assert!(detail.for_viewer(Some("bob")).is_none());
+        assert!(detail.for_viewer(None).is_none());
+        assert!(get_visible(&db, review.id, Some("bob"))
+            .await
+            .unwrap()
+            .is_none());
+        assert!(get_visible(&db, review.id, None).await.unwrap().is_none());
+        assert!(
+            list_visible(&db, "session-1", "changes", &branch.id, Some("bob"))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Round 1 lands, then a fresh pending draft: peers and the session
+        // see the delivered history but none of the round-2 words.
+        submit_round(&db, &review, "abc1234").await;
+        let comment = threads(&db, review.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|thread| thread.kind == KIND_CHANGE)
+            .unwrap();
+        add_session_reply(&db, review.id, comment.id, "session-1", "done")
+            .await
+            .unwrap();
+        let current = get(&db, review.id).await.unwrap().unwrap();
+        add_reviewer_reply(
+            &db,
+            review.id,
+            comment.id,
+            "alice",
+            current.revision,
+            "hidden reply",
+        )
+        .await
+        .unwrap();
+        let current = get(&db, review.id).await.unwrap().unwrap();
+        let current = add_change(&db, &current, "pending two").await;
+        let current = update_note(&db, current.id, "alice", current.revision, "secret two")
+            .await
+            .unwrap();
+
+        let peer = get_visible(&db, current.id, Some("bob"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(peer.pending_note, "");
+        assert!(peer.threads.iter().all(|thread| thread.round_id.is_some()));
+        // The round-1 comment and its overall note are history; the pending
+        // round-2 comment is stripped.
+        assert_eq!(peer.threads.len(), 2);
+        assert_eq!(
+            peer.replies.len(),
+            1,
+            "only the session's reply is visible to peers"
+        );
+        assert_eq!(peer.replies[0].author_role, ROLE_SESSION);
+        assert_eq!(peer.rounds.len(), 1);
+
+        let session = get_visible(&db, current.id, None).await.unwrap().unwrap();
+        assert_eq!(session.pending_note, "");
+        assert_eq!(session.replies.len(), 1);
+        assert_eq!(session.threads.len(), 2);
+
+        let creator = get_visible(&db, current.id, Some("alice"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(creator.pending_note, "secret two");
+        assert_eq!(creator.threads.len(), 3);
+        assert_eq!(creator.replies.len(), 2);
+
+        let listed = list_visible(&db, "session-1", "changes", &branch.id, Some("bob"))
+            .await
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, current.id);
+        assert!(listed[0]
+            .threads
+            .iter()
+            .all(|thread| thread.round_id.is_some()));
+    }
+
+    #[tokio::test]
+    async fn update_comment_cannot_change_anchor_kind_or_blank_the_version() {
+        let db = db().await;
+        let branch = branch::upsert(&db, "/repo", "weaver/anchor-kind", "main")
+            .await
+            .unwrap();
+        let review = envelope(&db, &branch.id, "alice").await;
+        let review = add_change(&db, &review, "change this").await;
+        let thread = threads(&db, review.id).await.unwrap()[0].clone();
+
+        // A text anchor cannot replace a change comment's anchor.
+        let text = text_anchor("quoted text");
+        let refused = update_comment(
+            &db,
+            review.id,
+            thread.id,
+            "alice",
+            review.revision,
+            &ThreadPatch {
+                anchor: Some(&text),
+                body: None,
+                subject_version: None,
+                snapshot_label: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(refused
+            .to_string()
+            .contains("cannot replace a change comment"));
+
+        // A blank subject version cannot be written.
+        let refused = update_comment(
+            &db,
+            review.id,
+            thread.id,
+            "alice",
+            review.revision,
+            &ThreadPatch {
+                body: Some("edited"),
+                anchor: None,
+                subject_version: Some("   "),
+                snapshot_label: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(refused.to_string().contains("non-empty subject version"));
+
+        // A matching-kind re-anchor with a real version still works.
+        let reanchored = change_anchor("src/other.rs", 40, 41);
+        let updated = update_comment(
+            &db,
+            review.id,
+            thread.id,
+            "alice",
+            review.revision,
+            &ThreadPatch {
+                body: Some("edited body"),
+                anchor: Some(&reanchored),
+                subject_version: Some("def5678"),
+                snapshot_label: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated.revision, review.revision + 1);
+        let edited = threads(&db, review.id).await.unwrap()[0].clone();
+        assert_eq!(edited.body, "edited body");
+        assert_eq!(edited.subject_version, "def5678");
+        assert!(edited.anchor_json.contains("src/other.rs"));
+    }
+
+    #[tokio::test]
+    async fn the_thread_ceiling_applies_to_quick_sends_and_notes() {
+        let db = db().await;
+        let branch = branch::upsert(&db, "/repo", "weaver/ceiling", "main")
+            .await
+            .unwrap();
+        let review = envelope(&db, &branch.id, "alice").await;
+        for index in 0..MAX_COMMENTS_PER_REVIEW {
+            sqlx::query(
+                "INSERT INTO review_threads
+                    (review_id, kind, scope, snapshot_label, subject_version, anchor_json, body)
+                 VALUES (?, 'change', 'all', 'branch head abc1234', 'abc1234', '{}', ?)",
+            )
+            .bind(review.id)
+            .bind(format!("comment {index}"))
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+
+        // A full-but-legal batch still submits (no note to add as thread 201).
+        let submitted = submit_round(&db, &review, "abc1234").await;
+        assert_eq!(submitted.review.revision, review.revision + 1);
+        assert_eq!(
+            threads(&db, review.id).await.unwrap().len() as i64,
+            MAX_COMMENTS_PER_REVIEW
+        );
+
+        // The quick-send path refuses at the ceiling.
+        let anchor = change_anchor("src/main.rs", 1, 2);
+        let refused = send_comment(
+            &db,
+            &new_review(&branch.id, "alice"),
+            &change_thread("quick send", &anchor),
+        )
+        .await
+        .unwrap_err();
+        assert!(refused.to_string().contains("at most 200 threads"));
+
+        // A note-carrying submit refuses too: the overall note would be
+        // thread 201.
+        let review = update_note(
+            &db,
+            submitted.review.id,
+            "alice",
+            submitted.review.revision,
+            "note",
+        )
+        .await
+        .unwrap();
+        let refused = submit(&db, review.id, "alice", review.revision, "abc1234")
+            .await
+            .unwrap_err();
+        assert!(refused.to_string().contains("at most 200 threads"));
+    }
+
+    #[tokio::test]
     async fn oversized_words_are_refused() {
         let db = db().await;
         let branch = branch::upsert(&db, "/repo", "weaver/bounds", "main")
@@ -2855,6 +3239,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_expired_delivering_lease_returns_to_the_ready_queue() {
+        let db = db().await;
+        let branch = branch::upsert(&db, "/repo", "weaver/lease-expiry", "main")
+            .await
+            .unwrap();
+        let review = envelope(&db, &branch.id, "alice").await;
+        let review = add_change(&db, &review, "round one").await;
+        let first = submit_round(&db, &review, "abc1234").await;
+        let review = add_change(&db, &first.review, "round two").await;
+        let second = submit_round(&db, &review, "abc1234").await;
+        let round1 = first.round.unwrap();
+        let round2 = second.round.unwrap();
+
+        // A live lease is not ready: only its holder may finish the round.
+        claim_round_delivery(&db, round1.id).await.unwrap().unwrap();
+        let ready = ready_rounds(&db, 10).await.unwrap();
+        assert!(
+            ready.is_empty(),
+            "a live delivering lease blocks itself and every later round"
+        );
+
+        // The holder crashes: the expired lease puts round 1 back on the ready
+        // list — never round 2 out of order — and a new worker steals it.
+        sqlx::query(
+            "UPDATE review_rounds SET lease_expires_at = '1970-01-01T00:00:00.000Z'
+             WHERE id = ?",
+        )
+        .bind(round1.id)
+        .execute(&db)
+        .await
+        .unwrap();
+        let ready = ready_rounds(&db, 10).await.unwrap();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].id, round1.id);
+        let reclaimed = claim_round_delivery(&db, round1.id).await.unwrap().unwrap();
+        assert!(mark_round_delivered(&db, round1.id, &reclaimed.token)
+            .await
+            .unwrap());
+        let ready = ready_rounds(&db, 10).await.unwrap();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].id, round2.id);
+    }
+
+    #[tokio::test]
     async fn round_delivery_lease_is_single_owner_and_recoverable() {
         let db = db().await;
         let branch = branch::upsert(&db, "/repo", "weaver/lease", "main")
@@ -2996,6 +3424,10 @@ mod tests {
         let queued = get_round(&db, round.id).await.unwrap().unwrap();
         assert_eq!(queued.delivery_state, "queued");
         assert!(queued.delivery_error.is_none());
+        assert_eq!(
+            queued.attempts, 0,
+            "a manual retry starts a fresh backoff budget"
+        );
         assert!(ready_rounds(&db, 10).await.unwrap().len() == 1);
         let refused = retry_round_delivery(&db, round.id).await.unwrap_err();
         assert!(refused.to_string().contains("failed review round delivery"));

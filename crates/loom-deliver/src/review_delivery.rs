@@ -584,6 +584,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_crashed_delivery_lease_does_not_starve_later_rounds() {
+        let db = crate::db::connect_in_memory().await.unwrap();
+        let branch = weaver_core::branch::upsert(&db, "/repo", "weaver/round-crash", "main")
+            .await
+            .unwrap();
+        acp_session(&db, &branch.id, "acp-fifo", "running").await;
+        let (_, round1, round2) = submit_two_rounds(&db, &branch.id).await;
+
+        // A worker claims round 1 and dies mid-flight: the round is left
+        // `delivering` with a lease that expires without a verdict.
+        review::claim_round_delivery(&db, round1.id)
+            .await
+            .unwrap()
+            .unwrap();
+        sqlx::query(
+            "UPDATE review_rounds SET lease_expires_at = '1970-01-01T00:00:00.000Z'
+             WHERE id = ?",
+        )
+        .bind(round1.id)
+        .execute(&db)
+        .await
+        .unwrap();
+
+        let state = test_state(db.clone());
+        let wakes = Arc::new(AtomicUsize::new(0));
+        state
+            .acp
+            .register_review_wake_probe("acp-fifo", true, Arc::clone(&wakes));
+
+        drain_with_timeout(&state, Duration::from_millis(50))
+            .await
+            .unwrap();
+
+        // The sweep reclaimed round 1 and delivered it; round 2 waited
+        // strictly behind it.
+        let delivered = review::get_round(&state.db, round1.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(delivered.delivery_state, "delivered");
+        let queued = review::get_round(&state.db, round2.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(queued.delivery_state, "queued");
+        let inbox: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM conversation_inbox WHERE round_id = ?")
+                .bind(round1.id)
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
+        assert_eq!(inbox, 1);
+
+        // The next sweep picks up round 2.
+        drain_with_timeout(&state, Duration::from_millis(50))
+            .await
+            .unwrap();
+        let delivered = review::get_round(&state.db, round2.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(delivered.delivery_state, "delivered");
+    }
+
+    #[tokio::test]
     async fn an_offline_branch_keeps_its_round_queued_with_zero_attempts() {
         let db = crate::db::connect_in_memory().await.unwrap();
         let branch = weaver_core::branch::upsert(&db, "/repo", "weaver/round-offline", "main")
