@@ -236,6 +236,11 @@ const LOOM_MIGRATIONS: &[(i64, &str, &str)] = &[
         "session-notes",
         include_str!("../migrations/0046_session_notes.sql"),
     ),
+    (
+        47,
+        "review-round-inbox",
+        include_str!("../migrations/0047_review_round_inbox.sql"),
+    ),
 ];
 
 const LOOM_STREAM: Stream = Stream::new("loom_schema_migrations", LOOM_MIGRATIONS);
@@ -624,6 +629,7 @@ mod tests {
             "payload",
             "claim_token",
             "claim_owner",
+            "round_id",
         ] {
             assert!(
                 inbox_columns.iter().any(|column| column == expected),
@@ -893,6 +899,57 @@ mod tests {
         );
         assert_eq!(row.get::<String, _>("state"), "delivered");
         assert_eq!(row.get::<Option<String>, _>("external_id"), None);
+    }
+
+    /// 0047 adds the per-round identity to the conversation inbox while
+    /// preserving existing rows and the stable delivery-key primary key.
+    #[tokio::test]
+    async fn review_round_inbox_migration_preserves_existing_rows() {
+        let db = core_connect_in_memory().await.unwrap();
+        migrate_through(&db, 46).await;
+        assert!(!table_columns(&db, "conversation_inbox")
+            .await
+            .unwrap()
+            .iter()
+            .any(|column| column == "round_id"));
+        sqlx::query(
+            "INSERT INTO conversation_inbox
+                (delivery_key, review_id, branch_id, preferred_session_id, payload)
+             VALUES ('review:legacy', 1, 'branch', 'session', 'immutable')",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+
+        LOOM_STREAM.apply_pending(&db).await.unwrap();
+
+        let columns = table_columns(&db, "conversation_inbox").await.unwrap();
+        assert!(columns.iter().any(|column| column == "round_id"));
+        let (round_id, state): (Option<i64>, String) = sqlx::query_as(
+            "SELECT round_id, state FROM conversation_inbox WHERE delivery_key = 'review:legacy'",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(round_id, None);
+        assert_eq!(state, "queued");
+
+        // New review-round deliveries carry both identities.
+        sqlx::query(
+            "INSERT INTO conversation_inbox
+                (delivery_key, review_id, round_id, branch_id, preferred_session_id, payload)
+             VALUES ('review-round:new', 1, 7, 'branch', 'session', 'round one')",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        let round_id: i64 = sqlx::query_scalar(
+            "SELECT round_id FROM conversation_inbox WHERE delivery_key = 'review-round:new'",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(round_id, 7);
     }
 
     #[tokio::test]

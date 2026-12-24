@@ -128,6 +128,11 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
         "artifact_archive",
         include_str!("../migrations/0021_artifact_archive.sql"),
     ),
+    (
+        22,
+        "code_review_v2",
+        include_str!("../migrations/0022_code_review_v2.sql"),
+    ),
 ];
 
 /// Latest core schema version compiled into this binary.
@@ -532,13 +537,19 @@ mod tests {
             .is_empty());
     }
 
-    /// Review migration 16 shipped the final review shape; later unrelated
-    /// migrations must preserve those columns and indexes.
+    /// Migration 16 shipped the legacy single-shot review shape; 22 drops and
+    /// recreates the review tables for the conversational model. Everything
+    /// unrelated survives, and the artifact id sequence — created by 16 and
+    /// still the allocator of immutable review subject identities — is kept
+    /// with its value intact.
     #[tokio::test]
-    async fn review_schema_is_final_when_v16_first_ships() {
+    async fn code_review_v2_replaces_the_legacy_review_tables() {
         let pool = empty_pool().await;
         STREAM.ensure_indicator(&pool).await.unwrap();
-        for (version, name, sql) in MIGRATIONS.iter().take(15) {
+        // Stand up the schema through 0015, then seed an artifact the way a
+        // pre-0016 database would carry one, so 0016 seeds the id sequence
+        // from real artifacts.
+        for (version, name, sql) in MIGRATIONS.iter().take_while(|(v, _, _)| *v < 16) {
             for statement in split_statements(sql) {
                 sqlx::query(&statement).execute(&pool).await.unwrap();
             }
@@ -547,6 +558,31 @@ mod tests {
         sqlx::query(
             "INSERT INTO artifacts (id, repo_root, name, title)
              VALUES (42, '/repo', 'design', 'Design')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        for (version, name, sql) in MIGRATIONS.iter().filter(|(v, _, _)| (16..22).contains(v)) {
+            for statement in split_statements(sql) {
+                sqlx::query(&statement).execute(&pool).await.unwrap();
+            }
+            STREAM.stamp(&pool, *version, name).await.unwrap();
+        }
+        // A pre-v22 database carries legacy review rows that must be dropped.
+        sqlx::query(
+            "INSERT INTO reviews
+                (repo_root, branch_id, session_id, subject_kind, subject_id, subject_key,
+                 subject_label, subject_version, status, created_by, delivery_key)
+             VALUES ('/repo', 'b1', 'session-1', 'artifact', '42', 'design',
+                     'design', '1', 'draft', 'alice', 'review:legacy')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO review_comments
+                (review_id, subject_version, anchor_kind, anchor_json, body)
+             VALUES (1, '1', 'text', '{}', 'legacy body')",
         )
         .execute(&pool)
         .await
@@ -560,32 +596,77 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(versions, all_versions());
+
+        // The legacy single-shot tables are gone; the new model is in place.
+        assert!(
+            table_columns(&pool, "review_comments")
+                .await
+                .unwrap()
+                .is_empty(),
+            "legacy review_comments must be dropped"
+        );
+        assert!(
+            table_columns(&pool, "review_delivery_outbox")
+                .await
+                .unwrap()
+                .is_empty(),
+            "legacy review_delivery_outbox must be dropped"
+        );
         let review_columns = table_columns(&pool, "reviews").await.unwrap();
-        assert!(review_columns.iter().any(|column| column == "subject_id"));
-        assert!(review_columns
-            .iter()
-            .any(|column| column == "draft_revision"));
-        let outbox_columns = table_columns(&pool, "review_delivery_outbox")
-            .await
-            .unwrap();
-        assert!(outbox_columns.iter().any(|column| column == "lease_token"));
-        assert!(!outbox_columns
-            .iter()
-            .any(|column| column == "lease_generation"));
-        assert!(table_columns(&pool, "review_prompt_deliveries")
-            .await
-            .unwrap()
-            .is_empty());
+        for expected in ["subject_id", "revision", "pending_note", "created_by"] {
+            assert!(
+                review_columns.iter().any(|column| column == expected),
+                "reviews must keep {expected}"
+            );
+        }
+        for gone in [
+            "subject_version",
+            "status",
+            "delivery_state",
+            "delivery_key",
+        ] {
+            assert!(
+                !review_columns.iter().any(|column| column == gone),
+                "legacy reviews column {gone} must be gone"
+            );
+        }
+        let round_columns = table_columns(&pool, "review_rounds").await.unwrap();
+        for expected in [
+            "round_number",
+            "delivery_key",
+            "delivery_state",
+            "lease_token",
+            "lease_expires_at",
+        ] {
+            assert!(
+                round_columns.iter().any(|column| column == expected),
+                "review_rounds must carry {expected}"
+            );
+        }
+        let thread_columns = table_columns(&pool, "review_threads").await.unwrap();
+        for expected in ["round_id", "kind", "resolved", "resolved_notified_round_id"] {
+            assert!(
+                thread_columns.iter().any(|column| column == expected),
+                "review_threads must carry {expected}"
+            );
+        }
+        let reply_columns = table_columns(&pool, "review_replies").await.unwrap();
+        for expected in ["thread_id", "round_id", "author_role"] {
+            assert!(
+                reply_columns.iter().any(|column| column == expected),
+                "review_replies must carry {expected}"
+            );
+        }
         let indexes: Vec<String> = sqlx::query_scalar(
             "SELECT sql FROM sqlite_master
-             WHERE type = 'index' AND name IN ('idx_reviews_one_draft', 'idx_reviews_subject')
-             ORDER BY name",
+             WHERE type = 'index' AND name = 'idx_reviews_subject'",
         )
         .fetch_all(&pool)
         .await
         .unwrap();
-        assert_eq!(indexes.len(), 2);
-        assert!(indexes.iter().all(|sql| sql.contains("subject_id")));
+        assert_eq!(indexes.len(), 1);
+        assert!(indexes[0].contains("subject_id"));
+        // The artifact id sequence survives with its value intact.
         let next_id: i64 =
             sqlx::query_scalar("SELECT next_id FROM artifact_id_sequence WHERE singleton = 1")
                 .fetch_one(&pool)
