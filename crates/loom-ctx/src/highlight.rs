@@ -362,7 +362,9 @@ impl TokenCache {
 }
 
 fn cache_get(key: &([u8; 32], String)) -> Option<Arc<LineTokens>> {
-    let mut cache = CACHE.lock().expect("highlight cache lock");
+    let mut cache = CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(entry) = cache.entries.get(key) {
         let tokens = entry.tokens.clone();
         if let Some(position) = cache.order.iter().position(|item| item == key) {
@@ -382,8 +384,17 @@ fn cache_insert(key: ([u8; 32], String), tokens: Arc<LineTokens>) {
             .map(|spans| 24 + spans.len() * 12)
             .sum::<usize>()
         + key.1.len();
-    let mut cache = CACHE.lock().expect("highlight cache lock");
-    cache.evict();
+    let mut cache = CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // A re-inserted key must not leave a stale position in the LRU order.
+    if cache.entries.contains_key(&key) {
+        if let Some(position) = cache.order.iter().position(|item| item == &key) {
+            cache.order.remove(position);
+        }
+    } else {
+        cache.evict();
+    }
     cache.order.push_back(key.clone());
     cache.bytes += approx_bytes;
     if let Some(previous) = cache.entries.insert(
@@ -604,7 +615,9 @@ mod tests {
             let filler = format!("fn f{index}() {{}}\n");
             highlight_for_file(&filler, b"filler.rs");
         }
-        let cache = CACHE.lock().expect("highlight cache lock");
+        let cache = CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         assert!(cache.entries.len() <= CACHE_MAX_ENTRIES);
         assert!(cache.bytes <= CACHE_MAX_BYTES);
     }

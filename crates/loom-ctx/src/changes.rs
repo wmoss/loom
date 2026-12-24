@@ -23,10 +23,10 @@ use tokio::process::Command;
 use tokio::time::Instant;
 use weaver_api::{
     ChangeAnchorDto, ChangeAnchorInputDto, ChangeBaseDto, ChangeBaseUnavailableReasonDto,
-    ChangeContentDto, ChangeFileContentDto, ChangeFileDto, ChangeFileStatusDto, ChangeHunkDto,
-    ChangeLimitsDto, ChangeLineDto, ChangeLineKindDto, ChangePathDto, ChangeScopeDto, ChangeSetDto,
-    ChangeSideDto, ChangeSourceDto, ChangeTotalsDto, CommitItemDto, CommitsView, ContentLineDto,
-    HighlightSpanDto,
+    ChangeContentDto, ChangeContentModeDto, ChangeFileContentDto, ChangeFileDto,
+    ChangeFileStatusDto, ChangeHunkDto, ChangeLimitsDto, ChangeLineDto, ChangeLineKindDto,
+    ChangePathDto, ChangeScopeDto, ChangeSetDto, ChangeSideDto, ChangeSourceDto, ChangeTotalsDto,
+    CommitItemDto, CommitsView, ContentLineDto, HighlightSpanDto,
 };
 use weaver_core::review::ChangeLineAnchor;
 
@@ -54,6 +54,8 @@ const EMPTY_TREE_OID: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 /// Cap for one on-demand content read: above it a file reports `Oversize`
 /// cleanly instead of exhausting memory.
 pub const MAX_CONTENT_FILE_BYTES: usize = 4 * 1024 * 1024;
+/// Above this many lines a file side is not served line-wise at all.
+pub const MAX_CONTENT_FILE_LINES: usize = 100_000;
 /// One content expansion request serves at most this many lines.
 pub const MAX_CONTENT_RANGE_LINES: u32 = 500;
 /// An anchor may span at most this many lines (bounded stored anchor).
@@ -833,6 +835,7 @@ fn parse_hunks(
             old_line: old,
             new_line: new,
             text,
+            text_truncated: cut,
             tokens: None,
             changed_spans: Vec::new(),
         });
@@ -967,6 +970,7 @@ async fn untracked_file(
             old_line: None,
             new_line: Some((index + 1) as u32),
             text,
+            text_truncated: cut,
             tokens: None,
             changed_spans: Vec::new(),
         });
@@ -1378,6 +1382,71 @@ async fn read_side(
     }
 }
 
+/// Resolve one path's raw diff entry in a scope, rename-aware. The scope's
+/// full raw diff is parsed — a pathspec-limited diff would hide renames.
+async fn scope_raw_entry(
+    boundary: &GitBoundary,
+    sides: &ScopeSides,
+    path: &[u8],
+) -> Result<Option<RawFile>> {
+    let mut args: Vec<&str> = vec!["--raw", "--full-index", "--find-renames", "-z"];
+    args.extend(sides.diff_revs.iter().map(String::as_str));
+    args.push("--");
+    let raw = capture_diff(boundary, &args, MAX_INVENTORY_BYTES).await?;
+    Ok(parse_raw_files(&raw.bytes)
+        .into_iter()
+        .find(|file| file.path == path || file.old_path.as_deref() == Some(path)))
+}
+
+/// Read a file's old side, rename-aware: when the path itself does not
+/// resolve in the old tree, the scope's raw diff entry names the file's
+/// previous path, and that is read instead.
+async fn read_old_side(
+    boundary: &GitBoundary,
+    sides: &ScopeSides,
+    path: &[u8],
+) -> Result<Option<CappedRead>> {
+    if let Some(read) = read_side(boundary, &sides.old, path).await? {
+        return Ok(Some(read));
+    }
+    match scope_raw_entry(boundary, sides, path).await? {
+        Some(entry) => match entry.old_path {
+            Some(old_path) => read_side(boundary, &sides.old, &old_path).await,
+            None => Ok(None),
+        },
+        None => Ok(None),
+    }
+}
+
+/// Read one side of a file in a scope, rename-aware on the old side.
+async fn read_side_for(
+    boundary: &GitBoundary,
+    sides: &ScopeSides,
+    side: ChangeSideDto,
+    path: &[u8],
+) -> Result<Option<CappedRead>> {
+    match side {
+        ChangeSideDto::Old => read_old_side(boundary, sides, path).await,
+        ChangeSideDto::New => read_side(boundary, &sides.new, path).await,
+    }
+}
+
+/// Is this path an untracked file of the current worktree? Guards the
+/// full-diff fallback so an unchanged tracked file is never fabricated into
+/// a whole-file addition.
+async fn is_untracked_path(boundary: &GitBoundary, path: &[u8]) -> Result<bool> {
+    let mut command = boundary.command();
+    command
+        .args(["ls-files", "--others", "--exclude-standard", "-z", "--"])
+        .arg(OsStr::from_bytes(path));
+    let (capture, success) =
+        capture_git_status(command, "ls-files --others <path>", 64 * 1024).await?;
+    if capture.timed_out {
+        bail!("git ls-files exceeded its deadline");
+    }
+    Ok(success && !capture.bytes.is_empty())
+}
+
 /// Exact 1-based line count of a capped read (a prefix count when the file
 /// exceeded the cap).
 fn count_lines(bytes: &[u8], read_truncated: bool) -> u32 {
@@ -1406,9 +1475,22 @@ fn side_text(read: &CappedRead, path: &[u8]) -> SideText {
 /// UTF-8, control characters sanitized, each line bounded. Anchors hash the
 /// same text the reviewer saw, so validation and serving must agree on it.
 fn sanitized_lines(bytes: &[u8]) -> Vec<String> {
+    sanitized_lines_with_cut(bytes)
+        .into_iter()
+        .map(|(text, _)| text)
+        .collect()
+}
+
+/// [`sanitized_lines`], keeping whether each served line was truncated by
+/// the line bound — token spans on a truncated line would carry offsets
+/// that no longer match the served text.
+fn sanitized_lines_with_cut(bytes: &[u8]) -> Vec<(String, bool)> {
     String::from_utf8_lossy(bytes)
         .lines()
-        .map(|line| sanitize_text(line, MAX_LINE_BYTES).0)
+        .map(|line| {
+            let (text, cut) = sanitize_text(line, MAX_LINE_BYTES);
+            (text, cut)
+        })
         .collect()
 }
 
@@ -1424,8 +1506,8 @@ fn attach_line_tokens(file: &mut ChangeFileDto, old: Option<&SideText>, new: Opt
     for hunk in file.hunks.iter_mut() {
         for line in hunk.lines.iter_mut() {
             // A line whose served text was truncated cannot carry honest
-            // token offsets.
-            if line.text.len() > MAX_LINE_BYTES {
+            // token offsets, whatever its rendered length.
+            if line.text_truncated || line.text.len() > MAX_LINE_BYTES {
                 line.tokens = None;
                 continue;
             }
@@ -1462,6 +1544,8 @@ fn mark_word_spans(hunk: &mut ChangeHunkDto) {
         for pair in 0..pairs {
             let (deletion, addition) = (&lines[del_start + pair], &lines[del_end + pair]);
             if deletion.text == addition.text
+                || deletion.text_truncated
+                || addition.text_truncated
                 || deletion.text.len() > MAX_LINE_BYTES
                 || addition.text.len() > MAX_LINE_BYTES
             {
@@ -2232,10 +2316,11 @@ pub async fn commits(work_dir: &Path, base_reference: &str, limit: u32) -> Resul
             Ok(base) => {
                 let merge_base = base.oid.clone();
                 let range = format!("{merge_base}..{head_oid}");
-                let count = bootstrap_text(work_dir, &["rev-list", "--count", &range])
-                    .await?
-                    .and_then(|value| value.parse::<u32>().ok())
-                    .context("git rev-list --count returned no count")?;
+                let count =
+                    bootstrap_text(work_dir, &["rev-list", "--count", "--first-parent", &range])
+                        .await?
+                        .and_then(|value| value.parse::<u32>().ok())
+                        .context("git rev-list --count returned no count")?;
                 let log = capture_git(
                     &boundary,
                     &[
@@ -2321,21 +2406,21 @@ fn side_label(side: ChangeSideDto) -> &'static str {
 
 /// Read one file's side in one scope, on demand:
 ///
-/// * `start_line == 0 && end_line == 0` loads the **full diff** of a single
-///   previously truncated file (relaxed per-file budget, highlight tokens on
-///   every line);
-/// * otherwise an expanded context range `[start_line, end_line]` is served,
-///   bounded to [`MAX_CONTENT_RANGE_LINES`] lines, with exact full-file
-///   highlight tokens so a line expanded from outside a hunk highlights
-///   exactly as it would in place.
+/// * [`ChangeContentModeDto::Hunks`] loads the **full diff** of a single
+///   previously truncated file (relaxed per-file budget, rename-aware,
+///   highlight tokens on every line, both sides read from their true
+///   trees);
+/// * [`ChangeContentModeDto::Lines`] serves the expanded context range
+///   `[start_line, end_line]`, bounded to [`MAX_CONTENT_RANGE_LINES`]
+///   lines, with exact full-file highlight tokens so a line expanded from
+///   outside a hunk highlights exactly as it would in place.
 pub async fn load_content(
     work_dir: &Path,
     base_reference: &str,
     scope: &ChangeScopeDto,
     path_bytes: &str,
     side: ChangeSideDto,
-    start_line: u32,
-    end_line: u32,
+    mode: &ChangeContentModeDto,
 ) -> Result<ChangeFileContentDto> {
     let boundary = GitBoundary::load(work_dir).await?;
     let raw = URL_SAFE_NO_PAD
@@ -2343,19 +2428,10 @@ pub async fn load_content(
         .context("change path identity is not valid base64url")?;
     validate_path(&raw)?;
     let sides = resolve_sides(&boundary, base_reference, scope).await?;
-    let source = match side {
-        ChangeSideDto::Old => &sides.old,
-        ChangeSideDto::New => &sides.new,
-    };
     let path = path_dto(&raw);
     let language = highlight::language_for_path(&raw);
     let scope = scope.clone();
-    let read = read_side(&boundary, source, &raw).await.with_context(|| {
-        format!(
-            "the file is not present on the {} side in this scope",
-            side_label(side)
-        )
-    })?;
+    let read = read_side_for(&boundary, &sides, side, &raw).await?;
     let Some(read) = read else {
         bail!(
             "the file is not present on the {} side in this scope",
@@ -2380,107 +2456,100 @@ pub async fn load_content(
             truncated: read.truncated,
         });
     }
-
-    // Full diff of this one file (previously truncated in the initial view).
-    if start_line == 0 && end_line == 0 {
-        let full = load_content_full_diff(&boundary, &sides, &raw, &read).await?;
-        let total_line_count = count_lines(&read.bytes, read.truncated);
-        let total_on_side = match side {
-            ChangeSideDto::Old => full.old_line_count,
-            ChangeSideDto::New => total_line_count,
-        };
+    // Enforce the line ceiling before any line-wise materialization.
+    if count_lines(&read.bytes, false) > MAX_CONTENT_FILE_LINES as u32 {
         return Ok(ChangeFileContentDto {
             path,
             scope,
             side,
             lines: Vec::new(),
-            total_line_count: total_on_side,
+            total_line_count: 0,
             language,
-            content: full.content,
-            hunks: Some(full.hunks),
-            truncated: full.truncated,
+            content: ChangeContentDto::Oversize,
+            hunks: None,
+            truncated: true,
         });
     }
 
-    // Expanded context range.
-    if start_line == 0 || end_line < start_line {
-        bail!("content range is invalid; lines are 1-based");
-    }
-    let lines = sanitized_lines(&read.bytes);
-    let total_line_count = lines.len().min(u32::MAX as usize) as u32;
-    let mut end = end_line.min(start_line.saturating_add(MAX_CONTENT_RANGE_LINES - 1));
-    end = end.min(total_line_count);
-    let truncated = end < end_line || start_line > total_line_count;
-    let tokens = side_text(&read, &raw).tokens;
-    let mut rendered = Vec::new();
-    if start_line <= total_line_count {
-        for number in start_line..=end {
-            let text = lines[(number - 1) as usize].clone();
-            let line_tokens = if text.len() > MAX_LINE_BYTES {
-                None
-            } else {
-                tokens.as_ref().and_then(|table| {
-                    table
-                        .get((number - 1) as usize)
-                        .and_then(|spans| spans.clone())
-                })
+    match mode {
+        // Full diff of this one file (previously truncated in the initial
+        // view).
+        ChangeContentModeDto::Hunks => {
+            let full = load_content_full_diff(&boundary, &sides, &raw, &read).await?;
+            let total_on_side = match side {
+                ChangeSideDto::Old => full.old_line_count,
+                ChangeSideDto::New => full.new_line_count,
             };
-            rendered.push(ContentLineDto {
-                line_number: number,
-                text,
-                tokens: line_tokens,
-            });
+            Ok(ChangeFileContentDto {
+                path,
+                scope,
+                side,
+                lines: Vec::new(),
+                total_line_count: total_on_side,
+                language,
+                content: full.content,
+                hunks: Some(full.hunks),
+                truncated: full.truncated,
+            })
+        }
+        // Expanded context range.
+        ChangeContentModeDto::Lines {
+            start_line,
+            end_line,
+        } => {
+            let (start_line, end_line) = (*start_line, *end_line);
+            if start_line == 0 || end_line < start_line {
+                bail!("content range is invalid; lines are 1-based");
+            }
+            let lines = sanitized_lines_with_cut(&read.bytes);
+            let total_line_count = lines.len().min(u32::MAX as usize) as u32;
+            let mut end = end_line.min(start_line.saturating_add(MAX_CONTENT_RANGE_LINES - 1));
+            end = end.min(total_line_count);
+            let truncated = end < end_line || start_line > total_line_count;
+            let tokens = side_text(&read, &raw).tokens;
+            let mut rendered = Vec::new();
+            if start_line <= total_line_count {
+                for number in start_line..=end {
+                    let (text, cut) = lines[(number - 1) as usize].clone();
+                    let line_tokens = if cut || text.len() > MAX_LINE_BYTES {
+                        None
+                    } else {
+                        tokens.as_ref().and_then(|table| {
+                            table
+                                .get((number - 1) as usize)
+                                .and_then(|spans| spans.clone())
+                        })
+                    };
+                    rendered.push(ContentLineDto {
+                        line_number: number,
+                        text,
+                        tokens: line_tokens,
+                    });
+                }
+            }
+            Ok(ChangeFileContentDto {
+                path,
+                scope,
+                side,
+                lines: rendered,
+                total_line_count,
+                language,
+                content: ChangeContentDto::Text,
+                hunks: None,
+                truncated,
+            })
         }
     }
-    Ok(ChangeFileContentDto {
-        path,
-        scope,
-        side,
-        lines: rendered,
-        total_line_count,
-        language,
-        content: ChangeContentDto::Text,
-        hunks: None,
-        truncated,
-    })
-}
-
-/// `git diff` with the scope's revs, restricted to one raw byte path.
-async fn capture_diff_for_path(
-    boundary: &GitBoundary,
-    extra: &[&str],
-    revs: &[String],
-    path: &[u8],
-    retain: usize,
-) -> Result<Capture> {
-    let mut args: Vec<OsString> = vec![
-        "diff".into(),
-        "--no-ext-diff".into(),
-        "--no-textconv".into(),
-        "--no-color".into(),
-        "--ignore-submodules=dirty".into(),
-        "--submodule=short".into(),
-    ];
-    args.extend(extra.iter().map(OsString::from));
-    args.extend(revs.iter().map(OsString::from));
-    args.push("--".into());
-    args.push(OsStr::from_bytes(path).to_os_string());
-    let mut diff_command = boundary.command();
-    diff_command.args(&args);
-    let (capture, success) = capture_git_status(diff_command, "diff <path>", retain).await?;
-    if !success && !capture.truncated {
-        bail!("git diff failed for one path");
-    }
-    Ok(capture)
 }
 
 /// The complete diff of one file: content kind, full hunks with tokens and
-/// word-diff spans, bounded flags, and the old side's line count.
+/// word-diff spans, bounded flags, and each side's line count.
 struct FullDiff {
     content: ChangeContentDto,
     hunks: Vec<ChangeHunkDto>,
     truncated: bool,
     old_line_count: u32,
+    new_line_count: u32,
 }
 
 async fn load_content_full_diff(
@@ -2489,49 +2558,85 @@ async fn load_content_full_diff(
     raw: &[u8],
     read: &CappedRead,
 ) -> Result<FullDiff> {
-    // The raw entry tells us the file's status (and rename source, if any).
-    let raw_capture = capture_diff_for_path(
-        boundary,
-        &["--raw", "--full-index", "--find-renames", "-z"],
-        &sides.diff_revs,
-        raw,
-        MAX_INVENTORY_BYTES,
-    )
-    .await?;
-    let entries = parse_raw_files(&raw_capture.bytes);
-    let entry = entries.first();
-    let lines = sanitized_lines(&read.bytes);
+    // Resolve the file's raw entry from the scope's *full* raw diff. A
+    // pathspec-limited diff loses rename detection, and with it the old
+    // path, the deletion lines, and the old side's tokens.
+    let mut raw_args: Vec<&str> = vec!["--raw", "--full-index", "--find-renames", "-z"];
+    raw_args.extend(sides.diff_revs.iter().map(String::as_str));
+    raw_args.push("--");
+    let raw_capture = capture_diff(boundary, &raw_args, MAX_INVENTORY_BYTES).await?;
+    let raws = parse_raw_files(&raw_capture.bytes);
+    let position = raws
+        .iter()
+        .position(|file| file.path == raw || file.old_path.as_deref() == Some(raw));
 
-    let new_text = Some(side_text(read, raw));
-    let old_text = if let Some(old_path) = entry.and_then(|entry| entry.old_path.clone()) {
-        read_side(boundary, &sides.old, &old_path)
-            .await?
-            .map(|old_read| side_text(&old_read, &old_path))
-    } else if entry.is_some() {
-        // Not a rename: the old side lives at the same path.
-        read_side(boundary, &sides.old, raw)
-            .await?
-            .map(|old_read| side_text(&old_read, raw))
-    } else {
-        None
+    // An unchanged tracked file has no raw entry and must not be fabricated
+    // into a whole-file addition: only genuinely untracked files render
+    // that way, and never in the immutable commit scope.
+    if position.is_none() && (sides.commit.is_some() || !is_untracked_path(boundary, raw).await?) {
+        bail!("the file is unchanged in this scope");
+    }
+
+    // Read both sides from their true trees — the requested side's read is
+    // never substituted for the other side.
+    let (old_text, new_text) = match position.map(|index| &raws[index]) {
+        Some(entry) => {
+            let old_text = if entry.status == ChangeFileStatusDto::Added {
+                None
+            } else {
+                let old_path = entry.old_path.as_deref().unwrap_or(raw);
+                read_side(boundary, &sides.old, old_path)
+                    .await?
+                    .map(|old_read| side_text(&old_read, old_path))
+            };
+            let new_text = if entry.status == ChangeFileStatusDto::Deleted {
+                None
+            } else {
+                read_side(boundary, &sides.new, &entry.path)
+                    .await?
+                    .map(|new_read| side_text(&new_read, &entry.path))
+            };
+            (old_text, new_text)
+        }
+        // A verified-untracked file: only the new (worktree) side exists.
+        None => (None, Some(side_text(read, raw))),
     };
 
-    let (content, mut hunks, truncated) = if entry.is_none() {
+    let (content, mut hunks, truncated) = if let Some(index) = position {
+        // The full patch's sections follow the raw list's order (the same
+        // traversal git uses for both), so the entry's index selects this
+        // file's section — rename header, deletion lines and all.
+        let mut patch_args: Vec<&str> = vec!["--patch", "--find-renames", "--unified=3"];
+        patch_args.extend(sides.diff_revs.iter().map(String::as_str));
+        patch_args.push("--");
+        let patch = capture_diff(boundary, &patch_args, MAX_PATCH_BYTES).await?;
+        let section = patch_sections(&patch.bytes).into_iter().nth(index);
+        match section {
+            Some(section) => {
+                let mut remaining_total = FULL_DIFF_LINES;
+                let (content, hunks, truncated) =
+                    parse_hunks(section, &mut remaining_total, FULL_FILE_BUDGET);
+                (content, hunks, truncated || patch.truncated)
+            }
+            None => (ChangeContentDto::Text, Vec::new(), true),
+        }
+    } else {
         // An untracked file renders as one whole-file addition hunk.
+        let lines = sanitized_lines_with_cut(&read.bytes);
         let mut rendered = Vec::new();
         let mut file_truncated = false;
-        for (index, text) in lines.iter().enumerate() {
+        for (index, (text, cut)) in lines.iter().enumerate() {
             if index >= FULL_DIFF_LINES {
                 file_truncated = true;
                 break;
             }
-            let (text, cut) = sanitize_text(text, MAX_LINE_BYTES);
             file_truncated |= cut;
             rendered.push(ChangeLineDto {
                 kind: ChangeLineKindDto::Addition,
                 old_line: None,
                 new_line: Some((index + 1) as u32),
-                text,
+                text: text.clone(),
+                text_truncated: *cut,
                 tokens: None,
                 changed_spans: Vec::new(),
             });
@@ -2542,27 +2647,12 @@ async fn load_content_full_diff(
             truncated: file_truncated,
         };
         (ChangeContentDto::Text, vec![hunk], file_truncated)
-    } else {
-        let patch = capture_diff_for_path(
-            boundary,
-            &["--patch", "--find-renames", "--unified=3"],
-            &sides.diff_revs,
-            raw,
-            MAX_PATCH_BYTES,
-        )
-        .await?;
-        let mut sections = patch_sections(&patch.bytes);
-        let section = sections.pop_front().unwrap_or_default();
-        let mut remaining_total = FULL_DIFF_LINES;
-        let (content, hunks, truncated) =
-            parse_hunks(section, &mut remaining_total, FULL_FILE_BUDGET);
-        (content, hunks, truncated || patch.truncated)
     };
 
     // Attach exact full-file tokens and word-diff spans to every hunk line.
     for hunk in hunks.iter_mut() {
         for line in hunk.lines.iter_mut() {
-            if line.text.len() > MAX_LINE_BYTES {
+            if line.text_truncated || line.text.len() > MAX_LINE_BYTES {
                 line.tokens = None;
                 continue;
             }
@@ -2591,6 +2681,7 @@ async fn load_content_full_diff(
         hunks,
         truncated,
         old_line_count: old_text.as_ref().map_or(0, |text| text.line_count),
+        new_line_count: new_text.as_ref().map_or(0, |text| text.line_count),
     })
 }
 
@@ -2635,21 +2726,23 @@ pub async fn validate_and_derive_anchor(
         .context("change path identity is not valid base64url")?;
     validate_path(&raw)?;
     let sides = resolve_sides(&boundary, base_reference, &input.scope).await?;
-    let source = match input.side {
-        ChangeSideDto::Old => &sides.old,
-        ChangeSideDto::New => &sides.new,
-    };
-    let read = read_side(&boundary, source, &raw).await?.with_context(|| {
-        format!(
-            "the anchored file is not present on the {} side in this scope",
-            side_label(input.side)
-        )
-    })?;
+    let read = read_side_for(&boundary, &sides, input.side, &raw)
+        .await?
+        .with_context(|| {
+            format!(
+                "the anchored file is not present on the {} side in this scope",
+                side_label(input.side)
+            )
+        })?;
     if read.truncated {
         bail!("the anchored file exceeds the readable size bound");
     }
     if read.bytes.contains(&0) {
         bail!("the anchored file is binary");
+    }
+    // The line ceiling is enforced before materializing the file's lines.
+    if count_lines(&read.bytes, false) > MAX_CONTENT_FILE_LINES as u32 {
+        bail!("the anchored file exceeds the readable line bound");
     }
     let lines = sanitized_lines(&read.bytes);
     if input.start_line == 0 || input.end_line < input.start_line {
@@ -2724,16 +2817,17 @@ pub async fn is_change_anchor_stale(
         other => bail!("unknown anchor side {other:?}"),
     };
     let sides = resolve_sides(&boundary, base_reference, &ChangeScopeDto::All).await?;
-    let source = match side {
-        ChangeSideDto::Old => &sides.old,
-        ChangeSideDto::New => &sides.new,
-    };
-    let Some(read) = read_side(&boundary, source, &raw).await? else {
+    let Some(read) = read_side_for(&boundary, &sides, side, &raw).await? else {
         // The file left the scope entirely: unplaceable, and stale.
         return Ok(true);
     };
     if read.truncated || read.bytes.contains(&0) {
         // Content beyond judging, or no longer text: honestly stale.
+        return Ok(true);
+    }
+    // A file past the line ceiling cannot be judged line-wise: stale rather
+    // than guessing, and checked before materializing its lines.
+    if count_lines(&read.bytes, false) > MAX_CONTENT_FILE_LINES as u32 {
         return Ok(true);
     }
     let lines = sanitized_lines(&read.bytes);
@@ -3376,8 +3470,10 @@ mod tests {
             &ChangeScopeDto::All,
             &path.bytes,
             ChangeSideDto::New,
-            33,
-            37,
+            &ChangeContentModeDto::Lines {
+                start_line: 33,
+                end_line: 37,
+            },
         )
         .await
         .unwrap();
@@ -3407,8 +3503,10 @@ mod tests {
             &ChangeScopeDto::All,
             &path.bytes,
             ChangeSideDto::Old,
-            20,
-            20,
+            &ChangeContentModeDto::Lines {
+                start_line: 20,
+                end_line: 20,
+            },
         )
         .await
         .unwrap();
@@ -3422,8 +3520,10 @@ mod tests {
             &ChangeScopeDto::All,
             &path.bytes,
             ChangeSideDto::New,
-            1,
-            1000,
+            &ChangeContentModeDto::Lines {
+                start_line: 1,
+                end_line: 1000,
+            },
         )
         .await
         .unwrap();
@@ -3440,8 +3540,10 @@ mod tests {
             &ChangeScopeDto::All,
             &path_dto(b"long.rs").bytes,
             ChangeSideDto::New,
-            1,
-            600,
+            &ChangeContentModeDto::Lines {
+                start_line: 1,
+                end_line: 600,
+            },
         )
         .await
         .unwrap();
@@ -3461,8 +3563,10 @@ mod tests {
             &ChangeScopeDto::All,
             &path_dto(b"nope.rs").bytes,
             ChangeSideDto::New,
-            1,
-            1,
+            &ChangeContentModeDto::Lines {
+                start_line: 1,
+                end_line: 1,
+            },
         )
         .await;
         assert!(missing.is_err());
@@ -3505,8 +3609,7 @@ mod tests {
             &ChangeScopeDto::All,
             &big.path.bytes,
             ChangeSideDto::New,
-            0,
-            0,
+            &ChangeContentModeDto::Hunks,
         )
         .await
         .unwrap();
@@ -3764,5 +3867,241 @@ mod tests {
         assert!(is_change_anchor_stale(dir, "main", &mirrored_anchor)
             .await
             .unwrap());
+    }
+
+    /// A session repo whose branch renames `old.rs` to `new.rs` and edits one
+    /// line inside it.
+    async fn renamed_repo(tmp: &tempfile::TempDir) -> &Path {
+        let dir = repo(tmp);
+        let base = "let a1 = 1;\nlet a2 = 2;\nlet a3 = 3;\nlet a4 = 4;\nlet a5 = 5;\n";
+        std::fs::write(dir.join("old.rs"), base).unwrap();
+        let _base_sha = commit(dir, "base.txt");
+        git_setup(dir, &["checkout", "-q", "-b", "weaver/work"]);
+        git_setup(dir, &["mv", "old.rs", "new.rs"]);
+        std::fs::write(
+            dir.join("new.rs"),
+            "let a1 = 1;\nlet a2 = 20;\nlet a3 = 3;\nlet a4 = 4;\nlet a5 = 5;\n",
+        )
+        .unwrap();
+        git_setup(dir, &["commit", "-q", "-am", "rename and edit"]);
+        dir
+    }
+
+    #[tokio::test]
+    async fn full_diff_of_a_renamed_file_keeps_old_side_lines_tokens_and_spans() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = renamed_repo(&tmp).await;
+
+        // The all-scope view knows the rename and both sides' line counts.
+        let changes = load(dir, "main").await.unwrap();
+        let file = file_by_display(&changes, "new.rs");
+        assert_eq!(file.status, ChangeFileStatusDto::Renamed);
+        assert_eq!(file.old_path.as_ref().unwrap().display, "old.rs");
+        assert_eq!(file.old_line_count, 5);
+        assert_eq!(file.new_line_count, 5);
+
+        // Full diff requested on the OLD side, addressed by the NEW path:
+        // the old tree has no `new.rs`, so the rename must be resolved to
+        // read and highlight both sides from their true trees.
+        let content = load_content(
+            dir,
+            "main",
+            &ChangeScopeDto::All,
+            &path_dto(b"new.rs").bytes,
+            ChangeSideDto::Old,
+            &ChangeContentModeDto::Hunks,
+        )
+        .await
+        .unwrap();
+        assert_eq!(content.total_line_count, 5, "the old side has 5 lines");
+        let hunks = content.hunks.expect("full diff mode returns hunks");
+        let deletion = hunks
+            .iter()
+            .flat_map(|hunk| hunk.lines.iter())
+            .find(|line| line.kind == ChangeLineKindDto::Deletion)
+            .expect("the rename keeps its deletion lines");
+        assert_eq!(deletion.text, "let a2 = 2;");
+        assert_eq!(deletion.old_line, Some(2));
+        assert!(
+            deletion.tokens.is_some(),
+            "deletion lines highlight from the renamed old tree"
+        );
+        assert!(!deletion.changed_spans.is_empty());
+        let addition = hunks
+            .iter()
+            .flat_map(|hunk| hunk.lines.iter())
+            .find(|line| line.kind == ChangeLineKindDto::Addition)
+            .expect("the edit keeps its addition line");
+        assert_eq!(addition.text, "let a2 = 20;");
+        assert!(
+            addition.tokens.is_some(),
+            "addition lines highlight from the NEW tree even when side == Old was requested"
+        );
+        assert!(!addition.changed_spans.is_empty());
+
+        // Addressing the same full diff through the old path resolves it too.
+        let content = load_content(
+            dir,
+            "main",
+            &ChangeScopeDto::All,
+            &path_dto(b"old.rs").bytes,
+            ChangeSideDto::Old,
+            &ChangeContentModeDto::Hunks,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            content.hunks.expect("hunks").len(),
+            hunks.len(),
+            "the same rename section is served either way it is addressed"
+        );
+        assert_eq!(content.total_line_count, 5);
+    }
+
+    #[tokio::test]
+    async fn old_side_anchors_on_renamed_files_validate_and_stay_fresh() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = renamed_repo(&tmp).await;
+
+        // Commenting on the old side of the renamed file, addressed by the
+        // new path the reviewer was looking at.
+        let input = ChangeAnchorInputDto {
+            scope: ChangeScopeDto::All,
+            path_bytes: path_dto(b"new.rs").bytes,
+            side: ChangeSideDto::Old,
+            start_line: 2,
+            end_line: 2,
+            expected_text_hash: sha256_hex("let a2 = 2;"),
+        };
+        let derived = validate_and_derive_anchor(dir, "main", &input)
+            .await
+            .unwrap();
+        assert_eq!(derived.selected, vec!["let a2 = 2;".to_string()]);
+        assert_eq!(derived.context_before, vec!["let a1 = 1;".to_string()]);
+        assert_eq!(
+            derived.context_after,
+            vec!["let a3 = 3;".to_string(), "let a4 = 4;".to_string()]
+        );
+
+        // The same selection addressed through the old path validates too.
+        let input_by_old_path = ChangeAnchorInputDto {
+            path_bytes: path_dto(b"old.rs").bytes,
+            ..input.clone()
+        };
+        assert!(validate_and_derive_anchor(dir, "main", &input_by_old_path)
+            .await
+            .is_ok());
+
+        // A stale hash is still rejected on the renamed old side.
+        let stale = ChangeAnchorInputDto {
+            expected_text_hash: sha256_hex("let a2 = 20;"),
+            ..input.clone()
+        };
+        assert!(validate_and_derive_anchor(dir, "main", &stale)
+            .await
+            .is_err());
+
+        // Staleness of an old-side anchor on the renamed file: the old side
+        // is the merge-base blob, so the anchor holds.
+        let anchor = anchor_for(
+            &path_dto(b"new.rs"),
+            "old",
+            2,
+            2,
+            vec!["let a2 = 2;"],
+            vec!["let a1 = 1;"],
+            vec!["let a3 = 3;"],
+        );
+        assert!(
+            !is_change_anchor_stale(dir, "main", &anchor).await.unwrap(),
+            "the renamed old side is read at its previous path"
+        );
+    }
+
+    #[tokio::test]
+    async fn line_ceiling_reports_oversize_before_materializing_lines() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = repo(&tmp);
+        commit(dir, "base.txt");
+        let huge: Vec<String> = (1..=(MAX_CONTENT_FILE_LINES + 1))
+            .map(|number| format!("let h{number} = {number};"))
+            .collect();
+        std::fs::write(dir.join("huge.rs"), format!("{}\n", huge.join("\n"))).unwrap();
+        let path = path_dto(b"huge.rs");
+
+        // Expansion degrades to `Oversize` without serving lines.
+        let content = load_content(
+            dir,
+            "main",
+            &ChangeScopeDto::All,
+            &path.bytes,
+            ChangeSideDto::New,
+            &ChangeContentModeDto::Lines {
+                start_line: 1,
+                end_line: 10,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(content.content, ChangeContentDto::Oversize);
+        assert!(content.truncated);
+        assert!(content.lines.is_empty());
+        assert_eq!(content.total_line_count, 0);
+
+        // Anchor validation on such a file is refused cleanly.
+        let input = ChangeAnchorInputDto {
+            scope: ChangeScopeDto::All,
+            path_bytes: path.bytes.clone(),
+            side: ChangeSideDto::New,
+            start_line: 1,
+            end_line: 1,
+            expected_text_hash: sha256_hex("let h1 = 1;"),
+        };
+        assert!(validate_and_derive_anchor(dir, "main", &input)
+            .await
+            .is_err());
+
+        // A stored anchor on it cannot be judged: honestly stale.
+        let anchor = anchor_for(&path, "new", 1, 1, vec!["let h1 = 1;"], vec![], vec![]);
+        assert!(is_change_anchor_stale(dir, "main", &anchor).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn full_diff_of_an_unchanged_tracked_file_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dir, _base) = session_repo(&tmp).await;
+        // `base.txt` exists in the worktree but is unchanged against the
+        // scope: no whole-file addition may be fabricated for it.
+        let result = load_content(
+            dir,
+            "main",
+            &ChangeScopeDto::All,
+            &path_dto(b"base.txt").bytes,
+            ChangeSideDto::New,
+            &ChangeContentModeDto::Hunks,
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "an unchanged tracked file has no diff to serve"
+        );
+
+        // A genuinely untracked file still renders its whole-file addition.
+        std::fs::write(dir.join("fresh.rs"), "fn fresh() {}\n").unwrap();
+        let content = load_content(
+            dir,
+            "main",
+            &ChangeScopeDto::All,
+            &path_dto(b"fresh.rs").bytes,
+            ChangeSideDto::New,
+            &ChangeContentModeDto::Hunks,
+        )
+        .await
+        .unwrap();
+        let hunks = content.hunks.expect("untracked files serve hunks");
+        assert_eq!(hunks.len(), 1);
+        assert_eq!(hunks[0].lines.len(), 1);
+        assert_eq!(hunks[0].lines[0].text, "fn fresh() {}");
+        assert!(hunks[0].lines[0].tokens.is_some());
     }
 }

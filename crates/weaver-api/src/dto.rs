@@ -1938,6 +1938,11 @@ pub struct ChangeLineDto {
     pub old_line: Option<u32>,
     pub new_line: Option<u32>,
     pub text: String,
+    /// Internal render marker: true when `text` was truncated by the line
+    /// bound, so token spans must be suppressed (their offsets would lie).
+    /// Never serialized and never part of the API surface.
+    #[serde(skip)]
+    pub text_truncated: bool,
     /// Semantic syntax highlight spans over `text`, in UTF-16 code-unit
     /// offsets; `None` renders the line plain (never wrongly highlighted).
     #[serde(default)]
@@ -2098,6 +2103,20 @@ pub struct HighlightSpanDto {
 pub struct InlineChangeSpanDto {
     pub start: u32,
     pub end: u32,
+}
+
+/// How one on-demand content request reads a file: an expanded line range
+/// on one side, or the full diff hunks of a single previously truncated
+/// file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case", tag = "mode")]
+pub enum ChangeContentModeDto {
+    /// Serve the lines `[start_line, end_line]` of the file's side, bounded
+    /// per call, with exact full-file highlight tokens.
+    Lines { start_line: u32, end_line: u32 },
+    /// Serve the complete diff hunks of this one file under a relaxed
+    /// per-file budget.
+    Hunks,
 }
 
 /// One rendered line of on-demand file content with exact full-file
@@ -3265,6 +3284,31 @@ pub struct QueuedInputView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn change_line_render_marker_never_leaks_into_the_api() {
+        let line = ChangeLineDto {
+            kind: ChangeLineKindDto::Context,
+            old_line: Some(1),
+            new_line: Some(1),
+            text: "same".to_string(),
+            text_truncated: true,
+            tokens: None,
+            changed_spans: Vec::new(),
+        };
+        let json = serde_json::to_value(&line).unwrap();
+        assert!(
+            json.get("text_truncated").is_none(),
+            "the internal render marker must not be serialized"
+        );
+        let schema = serde_json::to_value(schemars::schema_for!(ChangeLineDto)).unwrap();
+        let properties = schema["properties"].as_object().unwrap();
+        assert!(
+            !properties.contains_key("text_truncated"),
+            "the internal render marker must not appear in the API schema"
+        );
+        assert!(properties.contains_key("tokens"));
+    }
 
     #[test]
     fn session_mcp_policy_accepts_legacy_adapter_field() {
