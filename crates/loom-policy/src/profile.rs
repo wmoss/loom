@@ -1313,6 +1313,59 @@ mod tests {
         assert!(upsert(&db, &input).await.is_err());
     }
 
+    /// Tool-set rules in `allowed_tools` are deliberately exempt from the
+    /// ACP requirement: they expand to concrete tool rules a terminal
+    /// runtime simply ignores, so a profile may carry them across a runtime
+    /// switch. A *restricted* profile enjoys no such exemption — restricted
+    /// demands the ACP protocol outright, tool-set rule or not.
+    #[tokio::test]
+    async fn tool_set_rules_validate_on_terminal_profiles_but_not_restricted_ones() {
+        let db = crate::db::connect_in_memory().await.unwrap();
+        let mut input = get(&db, DEFAULT_PROFILE)
+            .await
+            .unwrap()
+            .unwrap()
+            .as_input()
+            .unwrap();
+        input.protocol = "terminal".to_string();
+        input.mcp_access = weaver_api::McpAccess {
+            mode: "none".to_string(),
+            groups: Vec::new(),
+        };
+        input.allowed_tools = vec![REVIEW_READ_GRANT.to_string()];
+        let saved = upsert(&db, &input).await.unwrap();
+        assert_eq!(saved.protocol, "terminal");
+        assert_eq!(
+            saved.allowed_tool_rules().unwrap(),
+            vec![REVIEW_READ_GRANT.to_string()],
+            "a terminal (non-ACP) profile may carry a tool-set rule"
+        );
+
+        // The same tool-set rule on a restricted profile with a non-ACP
+        // protocol is refused: restricted requires the ACP protocol.
+        let mut restricted = input.clone();
+        restricted.restricted = true;
+        restricted.class = "automation".to_string();
+        restricted.strict = true;
+        restricted.env_clear = true;
+        restricted.mode = "default".to_string();
+        restricted.prelude = "none".to_string();
+        restricted.protocol = "terminal".to_string();
+        assert!(upsert(&db, &restricted).await.is_err());
+
+        // Control: the identical restricted profile on its declared ACP
+        // protocol validates, so the refusal above is the protocol, not the
+        // tool-set rule.
+        restricted.protocol = String::new();
+        let saved = upsert(&db, &restricted).await.unwrap();
+        assert_eq!(saved.protocol, "acp");
+        assert!(saved.restricted);
+        assert_eq!(
+            saved.allowed_tool_rules().unwrap(),
+            vec![REVIEW_READ_GRANT.to_string()]
+        );
+    }
+
     #[tokio::test]
     async fn github_credentials_are_scoped_by_profile_class() {
         let db = crate::db::connect_in_memory().await.unwrap();

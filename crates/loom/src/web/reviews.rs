@@ -22,6 +22,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use weaver_api::operations::reviews;
 use weaver_api::{
     ArtifactTextAnchorDto, ChangeAnchorDto, ChangeAnchorInputDto, ChangePathDto, ChangeSideDto,
@@ -109,25 +110,53 @@ struct SubjectView {
     worktree: Option<(std::path::PathBuf, String)>,
 }
 
+/// Resolve a review subject for a read. The changes case is deliberately
+/// cheap and durable rather than exhaustive:
+///
+/// * The subject version is the branch head — one `git rev-parse` — because
+///   that is the only thing the projection does with a full All-changes
+///   snapshot, and [`review_dto`] runs on every read of every review.
+/// * A session row that no longer resolves, a session that moved off the
+///   reviewed branch, or a worktree that has left the disk (an archived
+///   session's checkout is removed) degrades to a history-only view instead
+///   of erroring: the delivered rounds and threads stay readable, change
+///   anchors read as stale (there is nothing left to judge them against),
+///   and a submit is refused downstream on the missing version.
 async fn subject_view(st: &AppState, item: &review::Review) -> ApiResult<SubjectView> {
     match item.subject_kind.as_str() {
         "changes" => {
-            let (session, branch) = require_session(&st.db, &item.session_id).await?;
+            let (session, branch) = match require_session(&st.db, &item.session_id).await {
+                Ok(pair) => pair,
+                Err(error) if error.is_not_found() => {
+                    return Ok(SubjectView {
+                        current_version: None,
+                        worktree: None,
+                    });
+                }
+                Err(error) => return Err(error),
+            };
             if branch.id != item.branch_id || item.subject_id != branch.id {
-                return Err(AppError::bad_request("invalid changes review subject"));
+                tracing::debug!(review = item.id, "review session moved off its branch");
+                return Ok(SubjectView {
+                    current_version: None,
+                    worktree: None,
+                });
             }
-            let changes = crate::changes::load_scoped(
-                Path::new(&session.work_dir),
-                &branch.base_branch,
-                &weaver_api::ChangeScopeDto::All,
-            )
-            .await?;
+            let work_dir = std::path::PathBuf::from(session.work_dir);
+            if !tokio::fs::try_exists(&work_dir).await.unwrap_or(false) {
+                tracing::debug!(review = item.id, work_dir = %work_dir.display(),
+                    "session worktree is gone; the review reads as history");
+                return Ok(SubjectView {
+                    current_version: None,
+                    worktree: None,
+                });
+            }
+            let head = weaver_core::git::resolve_commit(&work_dir, "HEAD")
+                .await
+                .ok();
             Ok(SubjectView {
-                current_version: changes.head_oid.or(changes.version),
-                worktree: Some((
-                    std::path::PathBuf::from(session.work_dir),
-                    branch.base_branch.clone(),
-                )),
+                current_version: head,
+                worktree: Some((work_dir, branch.base_branch)),
             })
         }
         "artifact" => {
@@ -233,6 +262,26 @@ async fn derived_change_anchor(
     Ok((anchor, derived.subject_version, scope, snapshot_label))
 }
 
+/// The all-scope anchor input naming exactly a refreshed anchor's selection:
+/// run through [`derived_change_anchor`] it re-derives the snapshot identity
+/// (`blob:` content digest) the refreshed anchor now reads against — the same
+/// identity a fresh all-scope comment would carry.
+fn all_scope_input(refreshed: &ChangeLineAnchor) -> ChangeAnchorInputDto {
+    let mut hasher = Sha256::new();
+    hasher.update(refreshed.selected.join("\n").as_bytes());
+    ChangeAnchorInputDto {
+        scope: weaver_api::ChangeScopeDto::All,
+        path_bytes: refreshed.path_bytes.clone(),
+        side: match refreshed.side.as_str() {
+            "old" => ChangeSideDto::Old,
+            _ => ChangeSideDto::New,
+        },
+        start_line: refreshed.start_line,
+        end_line: refreshed.end_line,
+        expected_text_hash: hex::encode(hasher.finalize()),
+    }
+}
+
 /// Verify a document comment's quote against the exact artifact revision it
 /// names. A quote that does not hold in its revision is rejected before
 /// anything is stored.
@@ -303,7 +352,10 @@ fn kind_dto(kind: &str) -> ReviewThreadKindDto {
 
 /// Authoritative content staleness for one thread. Change anchors are judged
 /// against the current all-changes state; document anchors against the
-/// document's latest revision; overall notes never go stale.
+/// document's latest revision; overall notes never go stale. A change subject
+/// with no worktree (a missing or removed session checkout) has nothing to
+/// judge against, so its anchors degrade to stale without touching git at all
+/// — one absent worktree must not cost a boundary setup per thread.
 async fn thread_is_stale(
     st: &AppState,
     item: &review::Review,
@@ -842,7 +894,41 @@ async fn comments_update_operation(
                             .await
                             {
                                 Ok(Some(refreshed)) => {
-                                    new_anchor = Some(ReviewAnchor::Change(refreshed))
+                                    // The refreshed text was re-read from the
+                                    // current all-changes state, so the
+                                    // comment's snapshot identity must move
+                                    // with it: a commit-scoped word edited
+                                    // after drift must not deliver under its
+                                    // old commit's identity. Re-derive the
+                                    // identity through the exact validation a
+                                    // fresh all-scope comment takes; if a
+                                    // concurrent edit raced the re-read, the
+                                    // refresh itself still stands and the
+                                    // recorded identity stays.
+                                    match derived_change_anchor(
+                                        st,
+                                        &item,
+                                        &all_scope_input(&refreshed),
+                                    )
+                                    .await
+                                    {
+                                        Ok((anchor, subject_version, _, _)) => {
+                                            new_anchor = Some(anchor);
+                                            new_subject_version = Some(subject_version);
+                                            new_scope = Some("all".to_string());
+                                            new_snapshot_label = Some("all changes".to_string());
+                                        }
+                                        Err(error) => {
+                                            new_anchor = Some(ReviewAnchor::Change(refreshed));
+                                            tracing::warn!(
+                                                review = input.id,
+                                                thread = current.id,
+                                                message = error.message(),
+                                                "refreshed anchor identity re-derivation \
+                                                 failed; keeping the recorded snapshot identity"
+                                            );
+                                        }
+                                    }
                                 }
                                 Ok(None) => {}
                                 Err(error) => tracing::warn!(
@@ -966,6 +1052,11 @@ async fn comments_reply_operation(
                     AppError::not_found("review")
                 } else if message.contains("only the reviewed session") {
                     AppError::new(axum::http::StatusCode::FORBIDDEN, message)
+                } else if message.contains("reply body") {
+                    // Body validation refuses the input, not the domain
+                    // state — the same 400 the human path's draft mutation
+                    // error mapping yields.
+                    AppError::bad_request(message)
                 } else {
                     AppError::conflict(message)
                 }
