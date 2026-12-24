@@ -170,10 +170,6 @@ function commonPrefix(a: string, b: string): number {
 // Public surface
 // ---------------------------------------------------------------------------
 
-/** Capture an anchor from a live selection Range inside `root`. Returns null for
- *  an empty/collapsed selection or one outside the rendered body. The quote and
- *  context are read from the same flattened text space `locate` searches, so the
- *  anchor round-trips to an exact match on the revision it was taken from. */
 /** The flattened-text window of one node's own context block (§ CONTEXT_BLOCK):
  *  where that block's text starts and ends in the flattened string. */
 function contextBlockWindow(
@@ -194,6 +190,10 @@ function contextBlockWindow(
   return start === null ? { start: 0, end: map.text.length } : { start, end };
 }
 
+/** Capture an anchor from a live selection Range inside `root`. Returns null for
+ *  an empty/collapsed selection or one outside the rendered body. The quote and
+ *  context are read from the same flattened text space `locate` searches, so the
+ *  anchor round-trips to an exact match on the revision it was taken from. */
 export function captureAnchor(root: HTMLElement, range: Range): TextAnchor | null {
   if (range.collapsed) return null;
   if (!root.contains(range.startContainer) || !root.contains(range.endContainer)) return null;
@@ -208,9 +208,9 @@ export function captureAnchor(root: HTMLElement, range: Range): TextAnchor | nul
   const start = map.text.indexOf(quote, lo);
   const s = start === -1 ? lo : start;
   const end = s + quote.length;
-  // Clip each side's context to the block that side lives in, so the
-  // recorded anchor is always one contiguous stretch of the raw markdown the
-  // server can re-derive (see CONTEXT_BLOCK).
+  // Clip each side's context to the block that side lives in, so single-block
+  // selections do not cross block boundaries into stripped markdown markers
+  // (see CONTEXT_BLOCK).
   const startBlock = contextBlockWindow(map, root, range.startContainer);
   const endBlock = contextBlockWindow(map, root, range.endContainer);
   return {

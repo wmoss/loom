@@ -773,8 +773,10 @@ test.describe('code review workspace', () => {
     );
     const bigText = `${bigLines.join('\n')}\n`;
     writeFile(weaver.repoPath, 'big.rs', bigText);
-    git(weaver.repoPath, 'add', '.');
-    git(weaver.repoPath, 'commit', '-m', 'add big module on main');
+    git(weaver.repoPath, 'add', 'big.rs');
+    if (git(weaver.repoPath, 'status', '--porcelain', 'big.rs').trim().length > 0) {
+      git(weaver.repoPath, 'commit', '-m', 'add big module on main');
+    }
 
     const session = await weaver.seedSession({
       goal: 'scale',

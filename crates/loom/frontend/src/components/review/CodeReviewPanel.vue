@@ -1073,7 +1073,7 @@ function onTraySubmitted(fresh: Review) {
                   role="status"
                   :data-testid="`diff-composer-lost-${composer.id}`"
                 >
-                  The file this comment was started on left the diff — its text is kept here.
+                  The file this comment was started on is not in this scope — its text is kept here.
                 </p>
                 <ReviewLineComposer
                   :path-display="composer.pathDisplay"
