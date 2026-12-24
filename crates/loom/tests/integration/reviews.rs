@@ -751,6 +751,16 @@ async fn anchor_validation_is_per_file_and_staleness_is_content_keyed() {
         panic!("the change anchor must survive the refresh");
     };
     assert_eq!(anchor.selected, vec!["one 5 EDITED".to_string()]);
+    // The refreshed text was re-read from the current all-changes state, so
+    // the comment's snapshot identity moves with it — never left on the
+    // snapshot it was originally anchored against.
+    assert_eq!(thread.scope, "all");
+    assert_eq!(thread.snapshot_label, "all changes");
+    assert!(
+        thread.subject_version.starts_with("blob:"),
+        "the refresh re-derives the all-scope content identity, got {}",
+        thread.subject_version
+    );
 
     // A comment whose file left the worktree persists — unplaceable and
     // stale, never deleted — and its body edit goes through without
@@ -1399,5 +1409,363 @@ async fn document_quick_send_refuses_pending_words_and_layout_preference_round_t
     assert!(
         mine.threads[0].is_stale,
         "a vanished quote marks the document thread stale"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Pending words stay private to their author across rounds
+// ---------------------------------------------------------------------------
+
+/// The exact `reviews::list` call one credential makes for a session's
+/// changes reviews.
+async fn list_changes_reviews_as(client: &weaver_api::Client, session: &str) -> Vec<ReviewDto> {
+    client
+        .invoke::<reviews::list::Op>(&reviews::list::Input {
+            subject_kind: ReviewSubjectKindDto::Changes,
+            subject_key: "changes".to_string(),
+            session: session.to_string(),
+        })
+        .await
+        .unwrap()
+}
+
+/// A view of an open review that carries pending words: the pending words a
+/// non-creator must not see anywhere — not in the counts, the note, the
+/// preview, the threads, or the replies — while the delivered history stays
+/// fully visible.
+fn assert_history_only(view: &ReviewDto, delivered_body: &str, round_word: &str) {
+    assert_eq!(view.pending_count, 0, "no pending words may leak");
+    assert_eq!(view.pending_note, "", "the pending note must be stripped");
+    assert_eq!(
+        view.pending_message, "",
+        "no submit preview for a non-creator"
+    );
+    assert_eq!(view.rounds.len(), 1, "round 1 history stays visible");
+    assert!(
+        view.rounds[0].message.contains(round_word),
+        "the delivered round message stays readable"
+    );
+    assert!(
+        view.threads
+            .iter()
+            .any(|thread| thread.body == delivered_body),
+        "the delivered thread stays visible"
+    );
+    let delivered = view
+        .threads
+        .iter()
+        .find(|thread| thread.body == delivered_body)
+        .unwrap();
+    assert!(
+        delivered.anchor.is_some(),
+        "the delivered anchor stays visible"
+    );
+    assert!(
+        !view
+            .threads
+            .iter()
+            .any(|thread| thread.body == "round two pending word"),
+        "a pending comment must be invisible to a non-creator"
+    );
+    assert!(
+        delivered
+            .replies
+            .iter()
+            .all(|reply| reply.body != "round two pending reply"),
+        "a pending reviewer reply must be invisible to a non-creator"
+    );
+}
+
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_round_two_words_stay_private_while_history_stays_visible() {
+    let ts = TestServer::start().await;
+    let (session, _head) = changes_session(&ts, "round2-privacy").await;
+
+    let review = ts
+        .client
+        .invoke::<reviews::create::Op>(&create_changes_review(&session.id))
+        .await
+        .unwrap();
+    let owner = review.created_by.clone();
+    let commented = add_comment(
+        &ts,
+        review.id,
+        review.revision,
+        CommentAnchorInputDto::Change(anchor_input(
+            ChangeScopeDto::All,
+            "src/lib.rs",
+            ChangeSideDto::New,
+            5,
+            5,
+            &["one 5"],
+        )),
+        "round one word",
+    )
+    .await
+    .unwrap();
+    let submitted = ts
+        .client
+        .invoke::<reviews::submit::Op>(&reviews::submit::Input {
+            id: commented.id,
+            expected_revision: commented.revision,
+        })
+        .await
+        .unwrap();
+    let delivered_thread = submitted
+        .threads
+        .iter()
+        .find(|thread| thread.body == "round one word")
+        .unwrap()
+        .clone();
+
+    // Draft the whole shape of a round 2: a pending note, a fresh pending
+    // comment, and a pending reviewer reply on a delivered thread.
+    let noted = ts
+        .client
+        .invoke::<reviews::update_note::Op>(&reviews::update_note::Input {
+            id: submitted.id,
+            expected_revision: submitted.revision,
+            note: "Round two overall note.".to_string(),
+        })
+        .await
+        .unwrap();
+    let drafted = add_comment(
+        &ts,
+        noted.id,
+        noted.revision,
+        CommentAnchorInputDto::Change(anchor_input(
+            ChangeScopeDto::All,
+            "src/lib.rs",
+            ChangeSideDto::New,
+            7,
+            7,
+            &["one 7"],
+        )),
+        "round two pending word",
+    )
+    .await
+    .unwrap();
+    let queued = ts
+        .client
+        .invoke::<reviews::comments::reply::Op>(&reviews::comments::reply::Input {
+            id: drafted.id,
+            comment_id: delivered_thread.id,
+            expected_revision: Some(drafted.revision),
+            body: "round two pending reply".to_string(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(queued.pending_count, 3);
+    for word in [
+        "Round two overall note.",
+        "round two pending word",
+        "round two pending reply",
+    ] {
+        assert!(
+            queued.pending_message.contains(word),
+            "the creator's preview must name {word}"
+        );
+    }
+    let mine = own_changes_review(&ts, &session.id, &owner).await;
+    assert_eq!(mine.pending_count, 3, "the creator still sees every word");
+
+    // A peer human operator sees the submitted history only.
+    let (bob, _bob_token) = human_credential(&ts, "bob-round2").await;
+    let bob_list = list_changes_reviews_as(&bob, &session.id).await;
+    assert_eq!(bob_list.len(), 1, "only the owner's review has rounds");
+    assert_history_only(&bob_list[0], "round one word", "round one word");
+
+    // So does the reviewed session — the words are for it, but only once
+    // delivered.
+    let (session_client, _session_token) = session_credential(&ts, &session).await;
+    let session_list = list_changes_reviews_as(&session_client, &session.id).await;
+    assert_eq!(session_list.len(), 1);
+    assert_history_only(&session_list[0], "round one word", "round one word");
+}
+
+// ---------------------------------------------------------------------------
+// One independent envelope per operator per subject
+// ---------------------------------------------------------------------------
+
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_operators_on_one_subject_hold_independent_envelopes() {
+    let ts = TestServer::start().await;
+    let (session, _head) = changes_session(&ts, "two-operators").await;
+
+    let alice = ts
+        .client
+        .invoke::<reviews::create::Op>(&create_changes_review(&session.id))
+        .await
+        .unwrap();
+    let (bob, _bob_token) = human_credential(&ts, "bob-envelope").await;
+    let bob_review = bob
+        .invoke::<reviews::create::Op>(&create_changes_review(&session.id))
+        .await
+        .unwrap();
+    assert_ne!(
+        alice.id, bob_review.id,
+        "each human operator gets their own envelope"
+    );
+    assert_ne!(alice.created_by, bob_review.created_by);
+
+    // Each drafts a private pending word on their own envelope.
+    let alice_noted = ts
+        .client
+        .invoke::<reviews::update_note::Op>(&reviews::update_note::Input {
+            id: alice.id,
+            expected_revision: alice.revision,
+            note: "alice's private note".to_string(),
+        })
+        .await
+        .unwrap();
+    let bob_noted = bob
+        .invoke::<reviews::update_note::Op>(&reviews::update_note::Input {
+            id: bob_review.id,
+            expected_revision: bob_review.revision,
+            note: "bob's private note".to_string(),
+        })
+        .await
+        .unwrap();
+
+    // While neither has delivered a round, each list shows only the caller's
+    // own envelope, and the other operator's draft is invisible outright.
+    let alice_list = list_changes_reviews_as(&ts.client, &session.id).await;
+    assert_eq!(alice_list.len(), 1);
+    assert_eq!(alice_list[0].id, alice_noted.id);
+    assert_eq!(alice_list[0].pending_count, 1);
+    assert_eq!(alice_list[0].pending_note, "alice's private note");
+    let bob_list = list_changes_reviews_as(&bob, &session.id).await;
+    assert_eq!(bob_list.len(), 1);
+    assert_eq!(bob_list[0].id, bob_noted.id);
+    assert_eq!(bob_list[0].pending_note, "bob's private note");
+    let bob_reading_alice = bob
+        .invoke::<reviews::get::Op>(&reviews::get::Input { id: alice.id })
+        .await;
+    assert!(
+        bob_reading_alice.is_err(),
+        "a peer cannot read a never-submitted draft"
+    );
+
+    // Alice submits: her envelope becomes public history, bob's stays
+    // private and pending — the two never merge.
+    let submitted = ts
+        .client
+        .invoke::<reviews::submit::Op>(&reviews::submit::Input {
+            id: alice_noted.id,
+            expected_revision: alice_noted.revision,
+        })
+        .await
+        .unwrap();
+    assert_eq!(submitted.rounds.len(), 1);
+
+    let bob_list_after = list_changes_reviews_as(&bob, &session.id).await;
+    assert_eq!(bob_list_after.len(), 2, "history is public, drafts are not");
+    let bobs_own = bob_list_after
+        .iter()
+        .find(|review| review.id == bob_review.id)
+        .unwrap();
+    assert_eq!(
+        bobs_own.pending_count, 1,
+        "bob's pending words are untouched"
+    );
+    assert_eq!(bobs_own.pending_note, "bob's private note");
+    let alices = bob_list_after
+        .iter()
+        .find(|review| review.id == alice.id)
+        .unwrap();
+    assert_eq!(
+        alices.pending_count, 0,
+        "alice's submitted words are history"
+    );
+    assert_eq!(alices.pending_note, "", "no pending note leaks to a peer");
+    assert_eq!(alices.rounds.len(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// Delivered history outlives the worktree it was taken on
+// ---------------------------------------------------------------------------
+
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delivered_history_stays_readable_after_the_worktree_is_gone() {
+    let ts = TestServer::start().await;
+    let (session, _head) = changes_session(&ts, "ghosted-worktree").await;
+
+    let review = ts
+        .client
+        .invoke::<reviews::create::Op>(&create_changes_review(&session.id))
+        .await
+        .unwrap();
+    let commented = add_comment(
+        &ts,
+        review.id,
+        review.revision,
+        CommentAnchorInputDto::Change(anchor_input(
+            ChangeScopeDto::All,
+            "src/lib.rs",
+            ChangeSideDto::New,
+            5,
+            5,
+            &["one 5"],
+        )),
+        "delivered before the wipe",
+    )
+    .await
+    .unwrap();
+    let submitted = ts
+        .client
+        .invoke::<reviews::submit::Op>(&reviews::submit::Input {
+            id: commented.id,
+            expected_revision: commented.revision,
+        })
+        .await
+        .unwrap();
+    assert_eq!(submitted.rounds.len(), 1);
+
+    // The session's worktree directory disappears — an archived session's
+    // checkout is removed while its history must remain readable.
+    std::fs::remove_dir_all(ts.repo_path()).unwrap();
+
+    let ghosted = ts
+        .client
+        .invoke::<reviews::get::Op>(&reviews::get::Input { id: submitted.id })
+        .await
+        .unwrap();
+    assert_eq!(
+        ghosted.rounds.len(),
+        1,
+        "the delivered round stays readable"
+    );
+    assert!(ghosted.rounds[0]
+        .message
+        .contains("delivered before the wipe"));
+    assert_eq!(ghosted.subject.current_version, "");
+    let thread = ghosted
+        .threads
+        .iter()
+        .find(|thread| thread.body == "delivered before the wipe")
+        .unwrap();
+    assert!(
+        thread.is_stale,
+        "a change anchor with no worktree to judge against reads as stale"
+    );
+    assert!(
+        thread.anchor.is_some(),
+        "the delivered anchor itself survives"
+    );
+
+    // The reviewed session reads the same history through its own
+    // credential.
+    let (session_client, _session_token) = session_credential(&ts, &session).await;
+    let session_list = list_changes_reviews_as(&session_client, &session.id).await;
+    assert_eq!(session_list.len(), 1);
+    assert_eq!(session_list[0].id, submitted.id);
+    assert!(
+        session_list[0].rounds[0]
+            .message
+            .contains("delivered before the wipe"),
+        "the session still reads its delivered review"
     );
 }

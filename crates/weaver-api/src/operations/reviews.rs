@@ -116,6 +116,12 @@ pub mod comments {
         /// submit, guarded by `expected_revision`), while the reviewed session
         /// appends an immediately-visible immutable reply. Any reply on a
         /// resolved thread reopens it.
+        ///
+        /// `scope = Global` only because the Input carries no session operand
+        /// to bind central scope checking to — the review id alone names the
+        /// target. The handler enforces the tighter rule itself: a session
+        /// credential may answer only a review of its own session, and a
+        /// human only their own envelope.
         #[operation(id = "reviews.comments.reply", actor = SessionSelf, scope = Global,
                     risk = Write, grants = ["loom/reviews/reply@v1"])]
         pub struct Input {
