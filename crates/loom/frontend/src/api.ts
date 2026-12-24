@@ -354,7 +354,6 @@ import type {
   ArtifactMeta,
   ArtifactView,
   Review,
-  ReviewComment,
   ChangeSet,
   IdeInfo,
   AgentMetadata,
@@ -648,10 +647,12 @@ export const resolveThread = (id: string, name: string, tid: number) =>
     branch: id,
   });
 
-// --- Staged reviews --------------------------------------------------------
+// --- Code review surface ----------------------------------------------------
+// One envelope per (reviewer, session, subject). The change-set subject is
+// scope-agnostic: `sessions.changes` names the lens, `reviews.*` the words.
 
 // `reviews.list` is one operation for both reads below, discriminated by the
-// `subject_kind`/`subject_key` pair exactly as the legacy query string was.
+// `subject_kind`/`subject_key` pair.
 export const listArtifactReviews = (id: string, name: string) =>
   invokeOperation('reviews.list', {
     subject_kind: 'artifact',
@@ -659,7 +660,22 @@ export const listArtifactReviews = (id: string, name: string) =>
     session: id,
   });
 
-export const getChanges = (id: string) => invokeOperation('sessions.changes', { session: id });
+/** One scope of the session's git work; `all` when omitted. */
+export const getChanges = (
+  id: string,
+  scope: import('./api/generated').ChangeScopeDto = { kind: 'all' },
+) => invokeOperation('sessions.changes', { session: id, scope });
+
+/** On-demand file content: expanded context lines, or a truncated file's
+ *  complete diff hunks. */
+export const getChangesContent = (
+  id: string,
+  body: Omit<OperationInput<'sessions.changes.content'>, 'session'>,
+) => invokeOperation('sessions.changes.content', { session: id, ...body });
+
+/** The session's branch commits over its merge-base. */
+export const listCommits = (id: string, limit?: number) =>
+  invokeOperation('sessions.commits', { session: id, limit: limit ?? null });
 
 export const listChangesReviews = (id: string) =>
   invokeOperation('reviews.list', {
@@ -673,6 +689,14 @@ export const listChangesReviews = (id: string) =>
 // session of their own for the dispatcher to fall back to.
 export const createReview = (id: string, body: Omit<OperationInput<'reviews.create'>, 'session'>) =>
   invokeOperation('reviews.create', { session: id, ...body });
+
+/** Set (or clear) the review's pending overall note. */
+export const updateReviewNote = (reviewId: number, expectedRevision: number, note: string) =>
+  invokeOperation('reviews.update_note', {
+    id: reviewId,
+    expected_revision: expectedRevision,
+    note,
+  });
 
 export const addReviewComment = (
   reviewId: number,
@@ -690,10 +714,33 @@ export const updateReviewComment = (
     ...body,
   });
 
-export const updateReview = (
+/** Answer a delivered thread: the creator queues a pending reply, the
+ *  reviewed session appends an immediately-visible one. */
+export const replyReviewComment = (
   reviewId: number,
-  body: Omit<OperationInput<'reviews.update'>, 'id'>,
-) => invokeOperation('reviews.update', { id: reviewId, ...body });
+  commentId: number,
+  body: Omit<OperationInput<'reviews.comments.reply'>, 'id' | 'comment_id'>,
+) => invokeOperation('reviews.comments.reply', { id: reviewId, comment_id: commentId, ...body });
+
+export const updateReviewReply = (
+  reviewId: number,
+  replyId: number,
+  expectedRevision: number,
+  body: string,
+) =>
+  invokeOperation('reviews.replies.update', {
+    id: reviewId,
+    reply_id: replyId,
+    expected_revision: expectedRevision,
+    body,
+  });
+
+export const deleteReviewReply = (reviewId: number, replyId: number, expectedRevision: number) =>
+  invokeOperation('reviews.replies.delete', {
+    id: reviewId,
+    reply_id: replyId,
+    expected_revision: expectedRevision,
+  });
 
 export const deleteReviewComment = (
   reviewId: number,
@@ -706,31 +753,26 @@ export const deleteReviewComment = (
     expected_revision: expectedRevision,
   });
 
-/** `reviews.discard` answers `200` with `{ discarded: true }` where the legacy
- *  `DELETE` answered `204` with an empty body. No caller reads the value. */
+/** `reviews.discard` answers `200` with `{ discarded: true }`; the envelope
+ *  row itself is deleted only when it never carried a submitted round. */
 export const discardReview = (reviewId: number, expectedRevision: number) =>
   invokeOperation('reviews.discard', { id: reviewId, expected_revision: expectedRevision });
 
-/** Send one anchored comment on an artifact to the agent at once, as a review
- *  of its own. Refused (409) while the caller has a review of it in progress. */
+/** Send one anchored comment on a document to the agent at once, as a review
+ *  of its own. Refused (409) while the caller has pending words on it. */
 export const sendReviewComment = (
   id: string,
   body: Omit<OperationInput<'reviews.send'>, 'session'>,
 ) => invokeOperation('reviews.send', { session: id, ...body });
 
-export const submitReview = (
-  reviewId: number,
-  body: { expected_revision: number; acknowledge_outdated: boolean },
-) => invokeOperation('reviews.submit', { id: reviewId, ...body });
+/** Freeze every pending word into a new round. A no-op read when nothing is
+ *  pending; never gates on staleness. */
+export const submitReview = (reviewId: number, expectedRevision: number) =>
+  invokeOperation('reviews.submit', { id: reviewId, expected_revision: expectedRevision });
 
-export const retargetReviewToCurrent = (reviewId: number, expectedRevision: number) =>
-  invokeOperation('reviews.retarget', {
-    id: reviewId,
-    expected_revision: expectedRevision,
-  });
-
-export const retryReviewDelivery = (reviewId: number) =>
-  invokeOperation('reviews.retry_delivery', { id: reviewId });
+/** Reset one failed round and retry its delivery at once. */
+export const retryReviewRound = (reviewId: number, roundId: number) =>
+  invokeOperation('reviews.rounds.retry', { id: reviewId, round_id: roundId });
 
 export const setReviewCommentResolution = (
   reviewId: number,

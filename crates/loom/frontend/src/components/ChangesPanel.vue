@@ -7,11 +7,10 @@ import {
   discardReview,
   getChanges,
   listChangesReviews,
-  retryReviewDelivery,
-  retargetReviewToCurrent,
+  retryReviewRound,
   submitReview,
-  updateReview,
   updateReviewComment,
+  updateReviewNote,
   ApiError,
 } from '../api';
 import type { ChangeAnchor, ChangeFile, ChangeHunk, ChangeLine, ChangeSet, Review } from '../types';
@@ -91,19 +90,13 @@ function mutationMessage(cause: unknown): string {
 
 const controller = new ReviewDraftController<Review>({
   saveSummary: async (current, summary) => {
-    const version = changes.value?.version;
-    if (!version) throw new Error('The change-set version is unavailable.');
     const review =
       current ??
       (await createReview(props.id, {
         subject_kind: 'changes',
         subject_key: 'changes',
-        subject_version: version,
       }));
-    return updateReview(review.id, {
-      expected_revision: review.draft_revision,
-      summary,
-    });
+    return updateReviewNote(review.id, review.revision, summary);
   },
   onDraft: (next) => {
     if (next) replaceReview(next);
@@ -268,17 +261,22 @@ async function saveComment() {
         (await createReview(props.id, {
           subject_kind: 'changes',
           subject_key: 'changes',
-          subject_version: capture.version,
         }));
       return addReviewComment(review.id, {
-        expected_revision: review.draft_revision,
-        subject_version: capture.version,
-        anchor_kind: 'change',
-        anchor: capture.anchor,
+        expected_revision: review.revision,
+        anchor: {
+          kind: 'change',
+          scope: { kind: 'all' },
+          path_bytes: capture.anchor.path.bytes,
+          side: capture.anchor.side,
+          start_line: capture.anchor.start_line,
+          end_line: capture.anchor.end_line,
+          expected_text_hash: '',
+        },
         body,
       });
     });
-    activeComment.value = updated.comments.at(-1)?.id ?? null;
+    activeComment.value = updated.threads.at(-1)?.id ?? null;
     pending.value = null;
     trayOpen.value = true;
     notice.value = 'Pending comment saved.';
@@ -294,7 +292,7 @@ async function editComment(payload: { commentId: number; body: string }) {
     await controller.command((current) => {
       if (!current) throw new Error('Review draft is unavailable.');
       return updateReviewComment(current.id, payload.commentId, {
-        expected_revision: current.draft_revision,
+        expected_revision: current.revision,
         body: payload.body,
       });
     });
@@ -307,7 +305,7 @@ async function removeComment(commentId: number) {
   try {
     await controller.command((current) => {
       if (!current) throw new Error('Review draft is unavailable.');
-      return deleteReviewComment(current.id, commentId, current.draft_revision);
+      return deleteReviewComment(current.id, commentId, current.revision);
     });
     activeComment.value = null;
   } catch (cause) {
@@ -316,16 +314,20 @@ async function removeComment(commentId: number) {
 }
 
 async function applyReanchor(commentId: number, anchor: ChangeAnchor) {
-  const version = changes.value?.version;
-  if (!version) return;
   try {
     await controller.command((current) => {
       if (!current) throw new Error('Review draft is unavailable.');
       return updateReviewComment(current.id, commentId, {
-        expected_revision: current.draft_revision,
-        subject_version: version,
-        anchor_kind: 'change',
-        anchor,
+        expected_revision: current.revision,
+        anchor: {
+          kind: 'change',
+          scope: { kind: 'all' },
+          path_bytes: anchor.path.bytes,
+          side: anchor.side,
+          start_line: anchor.start_line,
+          end_line: anchor.end_line,
+          expected_text_hash: '',
+        },
       });
     });
     reanchorComment.value = null;
@@ -355,7 +357,7 @@ async function discardDraft() {
   try {
     const id = await controller.freeze(async (current) => {
       if (!current) throw new Error('Review draft is unavailable.');
-      await discardReview(current.id, current.draft_revision);
+      await discardReview(current.id, current.revision);
       return { draft: null, result: current.id };
     });
     reviews.value = reviews.value.filter((review) => review.id !== id);
@@ -365,31 +367,16 @@ async function discardDraft() {
   }
 }
 
-async function retarget() {
-  if (!draft.value || draft.value.comments.length) return;
-  try {
-    await controller.command((current) => {
-      if (!current) throw new Error('Review draft is unavailable.');
-      return retargetReviewToCurrent(current.id, current.draft_revision);
-    });
-  } catch (cause) {
-    trayError.value = mutationMessage(cause);
-  }
-}
-
 async function submit() {
   submitting.value = true;
   try {
     const submitted = await controller.freeze(async (current) => {
       if (!current) throw new Error('Review draft is unavailable.');
-      const result = await submitReview(current.id, {
-        expected_revision: current.draft_revision,
-        acknowledge_outdated: acknowledgeOutdated.value,
-      });
+      const result = await submitReview(current.id, current.revision);
       replaceReview(result);
       return { draft: null, result };
     });
-    notice.value = `Review submitted · ${submitted.delivery_state}.`;
+    notice.value = `Review submitted · ${submitted.rounds.at(-1)?.delivery_state ?? 'queued'}.`;
   } catch (cause) {
     trayError.value = mutationMessage(cause);
   } finally {
@@ -398,18 +385,20 @@ async function submit() {
 }
 
 async function retryDelivery(item: Review) {
+  const failed = item.rounds.filter((round) => round.delivery_state === 'failed').at(-1);
+  if (!failed) return;
   try {
-    replaceReview(await retryReviewDelivery(item.id));
+    replaceReview(await retryReviewRound(item.id, failed.id));
   } catch (cause) {
     deliveryErrors[item.id] = (cause as Error).message;
   }
 }
 
 function navigate(direction: number) {
-  const comments = draft.value?.comments ?? [];
-  if (!comments.length) return;
-  const current = comments.findIndex((comment) => comment.id === activeComment.value);
-  activeComment.value = comments[(current + direction + comments.length) % comments.length].id;
+  const threads = draft.value?.threads ?? [];
+  if (!threads.length) return;
+  const current = threads.findIndex((thread) => thread.id === activeComment.value);
+  activeComment.value = threads[(current + direction + threads.length) % threads.length].id;
 }
 
 onMounted(load);
@@ -506,10 +495,10 @@ onMounted(load);
         </div>
       </article>
 
-      <div v-if="draft?.comments.length" class="space-y-1 p-3">
+      <div v-if="draft?.threads.length" class="space-y-1 p-3">
         <template v-if="draft">
           <ReviewCommentCard
-            v-for="comment in draft.comments"
+            v-for="comment in draft.threads"
             :key="comment.id"
             :review="draft"
             :comment="comment"
@@ -577,7 +566,6 @@ onMounted(load);
       @navigate="navigate"
       @focus-comment="activeComment = $event"
       @save-overall="saveOverall"
-      @retarget="retarget"
       @submit="submit"
       @retry="retryDelivery"
     />

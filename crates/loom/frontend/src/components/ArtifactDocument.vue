@@ -20,14 +20,13 @@ import {
   deleteReviewComment,
   discardReview,
   listArtifactReviews,
-  retryReviewDelivery,
-  retargetReviewToCurrent,
   resolveThread,
+  retryReviewRound,
   sendReviewComment,
   setReviewCommentResolution,
   submitReview,
-  updateReview,
   updateReviewComment,
+  updateReviewNote,
   ApiError,
 } from '../api';
 import {
@@ -181,19 +180,14 @@ let layoutReturnFocus: HTMLElement | null = null;
 let layoutDepth = 0;
 const reanchorCommentId = ref<number | null>(null);
 
-const draft = computed(() => reviews.value.find((review) => review.status === 'draft') ?? null);
+const draft = computed(() => reviews.value.find((review) => review.pending_count > 0) ?? null);
 const draftEntries = computed<ReviewEntry[]>(() =>
-  (draft.value?.comments ?? []).map((comment) => ({ review: draft.value!, comment })),
+  (draft.value?.threads ?? []).map((comment) => ({ review: draft.value!, comment })),
 );
 const allEntries = computed<ReviewEntry[]>(() => {
   const entries: ReviewEntry[] = [];
   for (const review of reviews.value) {
-    if (review.legacy) {
-      const first = review.comments[0];
-      if (first) entries.push({ review, comment: first });
-    } else {
-      for (const comment of review.comments) entries.push({ review, comment });
-    }
+    for (const comment of review.threads) entries.push({ review, comment });
   }
   return entries;
 });
@@ -254,17 +248,13 @@ const draftController = new ReviewDraftController<Review>({
       current = await createReview(props.id, {
         subject_kind: 'artifact',
         subject_key: props.artifactName,
-        subject_version: String(props.rev),
       });
     }
-    if (current.summary === summary) return current;
+    if (current.pending_note === summary) return current;
     summarySaving.value = true;
     trayError.value = '';
     try {
-      return await updateReview(current.id, {
-        expected_revision: current.draft_revision,
-        summary,
-      });
+      return await updateReviewNote(current.id, current.revision, summary);
     } finally {
       summarySaving.value = false;
     }
@@ -506,18 +496,14 @@ async function useSelection() {
       const updated = await draftController.command(async (current) => {
         if (!current) throw new Error('review draft is no longer available');
         return updateReviewComment(current.id, commentId, {
-          expected_revision: current.draft_revision,
+          expected_revision: current.revision,
+          anchor: { kind: 'document', ...anchor },
           subject_version: subjectVersion,
-          anchor_kind: 'text',
-          anchor,
         });
       });
       activeId.value = commentId;
       reanchorCommentId.value = null;
-      reviewNotice.value =
-        updated.subject.version === subjectVersion
-          ? `Comment re-anchored; review target is now revision ${subjectVersion}.`
-          : `Comment re-anchored to revision ${subjectVersion}; older anchors still remain.`;
+      reviewNotice.value = `Comment re-anchored to revision ${subjectVersion}.`;
       selection?.removeAllRanges();
       await nextTick();
       locateCycle();
@@ -640,17 +626,15 @@ async function createPendingComment() {
         (await createReview(props.id, {
           subject_kind: 'artifact',
           subject_key: props.artifactName,
-          subject_version: pendingComment.subjectVersion,
         }));
       return addReviewComment(review.id, {
-        expected_revision: review.draft_revision,
+        expected_revision: review.revision,
         subject_version: pendingComment.subjectVersion,
-        anchor_kind: 'text',
-        anchor: pendingComment.anchor,
+        anchor: { kind: 'document', ...pendingComment.anchor },
         body: text,
       });
     });
-    activeId.value = updated.comments.at(-1)?.id ?? null;
+    activeId.value = updated.threads.at(-1)?.id ?? null;
     closeComposer();
     trayOpen.value = true;
     reviewNotice.value = 'Pending comment saved. Submit the review when your feedback is complete.';
@@ -684,10 +668,10 @@ async function sendPendingComment() {
       replaceReview(result);
       return { draft: null, result };
     });
-    activeId.value = submitted.comments.at(-1)?.id ?? null;
+    activeId.value = submitted.threads.at(-1)?.id ?? null;
     closeComposer();
     reviewNotice.value =
-      submitted.delivery_state === 'delivered'
+      submitted.rounds.at(-1)?.delivery_state === 'delivered'
         ? 'Comment sent to the conversation.'
         : 'Comment sent and queued for the conversation.';
     await nextTick();
@@ -720,7 +704,7 @@ async function editComment(payload: { commentId: number; body: string }) {
     await draftController.command(async (current) => {
       if (!current) throw new Error('review draft is no longer available');
       return updateReviewComment(current.id, payload.commentId, {
-        expected_revision: current.draft_revision,
+        expected_revision: current.revision,
         body: payload.body,
       });
     });
@@ -736,7 +720,7 @@ async function removeComment(commentId: number) {
   try {
     await draftController.command(async (current) => {
       if (!current) throw new Error('review draft is no longer available');
-      return deleteReviewComment(current.id, commentId, current.draft_revision);
+      return deleteReviewComment(current.id, commentId, current.revision);
     });
     if (activeId.value === commentId) activeId.value = null;
     if (reanchorCommentId.value === commentId) reanchorCommentId.value = null;
@@ -758,10 +742,7 @@ async function setResolution(review: Review, commentId: number, resolved: boolea
       await loadReviews();
     } else {
       const updated = await setReviewCommentResolution(review.id, commentId, resolved);
-      replaceReview({
-        ...review,
-        comments: review.comments.map((comment) => (comment.id === updated.id ? updated : comment)),
-      });
+      replaceReview(updated);
     }
     reviewNotice.value = resolved ? 'Review comment resolved.' : 'Review comment reopened.';
   } catch (e) {
@@ -788,7 +769,7 @@ async function discardDraft() {
   try {
     const reviewId = await draftController.freeze(async (current) => {
       if (!current) throw new Error('review draft is no longer available');
-      await discardReview(current.id, current.draft_revision);
+      await discardReview(current.id, current.revision);
       return { draft: null, result: current.id };
     });
     reviews.value = reviews.value.filter((review) => review.id !== reviewId);
@@ -812,21 +793,6 @@ async function discardDraft() {
   }
 }
 
-async function retargetDraft() {
-  if (!draft.value || draft.value.comments.length) return;
-  trayError.value = '';
-  try {
-    const updated = await draftController.command(async (current) => {
-      if (!current) throw new Error('review draft is no longer available');
-      return retargetReviewToCurrent(current.id, current.draft_revision);
-    });
-    acknowledgeOutdated.value = false;
-    reviewNotice.value = `Review target moved to revision ${updated.subject.version}.`;
-  } catch (error) {
-    trayError.value = mutationMessage(error);
-  }
-}
-
 async function submitDraft() {
   if (!draft.value || submitting.value) return;
   if (!(await focusUnsavedComment('submitting the review'))) return;
@@ -835,10 +801,7 @@ async function submitDraft() {
   try {
     const submitted = await draftController.freeze(async (current) => {
       if (!current) throw new Error('review draft is no longer available');
-      const result = await submitReview(current.id, {
-        expected_revision: current.draft_revision,
-        acknowledge_outdated: acknowledgeOutdated.value,
-      });
+      const result = await submitReview(current.id, current.revision);
       replaceReview(result);
       return { draft: null, result };
     });
@@ -848,7 +811,7 @@ async function submitDraft() {
     summaryDirty.value = false;
     acknowledgeOutdated.value = false;
     reviewNotice.value =
-      submitted.delivery_state === 'delivered'
+      submitted.rounds.at(-1)?.delivery_state === 'delivered'
         ? 'Review submitted to the conversation.'
         : 'Review submitted and queued for the conversation.';
     await nextTick();
@@ -862,11 +825,13 @@ async function submitDraft() {
 
 async function retryDelivery(review: Review) {
   deliveryErrors.value[review.id] = '';
+  const failed = review.rounds.filter((round) => round.delivery_state === 'failed').at(-1);
+  if (!failed) return;
   try {
-    const updated = await retryReviewDelivery(review.id);
+    const updated = await retryReviewRound(review.id, failed.id);
     replaceReview(updated);
     reviewNotice.value =
-      updated.delivery_state === 'delivered'
+      updated.rounds.at(-1)?.delivery_state === 'delivered'
         ? 'Review delivered to the conversation.'
         : 'Review delivery retry queued.';
   } catch (e) {
@@ -1257,7 +1222,6 @@ const DocBody = () => {
       @navigate="navigateDraft"
       @focus-comment="focusComment"
       @save-overall="saveOverallNote"
-      @retarget="retargetDraft"
       @submit="submitDraft"
       @retry="retryDelivery"
     />

@@ -22,11 +22,11 @@ use tokio::io::{AsyncReadExt, BufReader};
 use tokio::process::Command;
 use tokio::time::Instant;
 use weaver_api::{
-    ChangeAnchorDto, ChangeAnchorInputDto, ChangeBaseDto, ChangeBaseUnavailableReasonDto,
-    ChangeContentDto, ChangeContentModeDto, ChangeFileContentDto, ChangeFileDto,
-    ChangeFileStatusDto, ChangeHunkDto, ChangeLimitsDto, ChangeLineDto, ChangeLineKindDto,
-    ChangePathDto, ChangeScopeDto, ChangeSetDto, ChangeSideDto, ChangeSourceDto, ChangeTotalsDto,
-    CommitItemDto, CommitsView, ContentLineDto, HighlightSpanDto,
+    ChangeAnchorInputDto, ChangeBaseDto, ChangeBaseUnavailableReasonDto, ChangeContentDto,
+    ChangeContentModeDto, ChangeFileContentDto, ChangeFileDto, ChangeFileStatusDto, ChangeHunkDto,
+    ChangeLimitsDto, ChangeLineDto, ChangeLineKindDto, ChangePathDto, ChangeScopeDto, ChangeSetDto,
+    ChangeSideDto, ChangeSourceDto, ChangeTotalsDto, CommitItemDto, CommitsView, ContentLineDto,
+    HighlightSpanDto,
 };
 use weaver_core::review::ChangeLineAnchor;
 
@@ -524,6 +524,7 @@ fn path_dto(raw: &[u8]) -> ChangePathDto {
     }
 }
 
+#[cfg(test)]
 fn decode_path(path: &ChangePathDto) -> Result<Vec<u8>> {
     URL_SAFE_NO_PAD
         .decode(&path.bytes)
@@ -2218,74 +2219,6 @@ pub async fn load_scoped(
     unreachable!("bounded change read always returns or retries once")
 }
 
-/// Validate a mutable comment anchor against the exact snapshot on screen.
-pub fn validate_anchor(
-    changes: &ChangeSetDto,
-    version: &str,
-    anchor: &ChangeAnchorDto,
-) -> Result<ChangeAnchorDto> {
-    if changes.version.as_deref() != Some(version) {
-        bail!("change-set version moved; refresh before anchoring");
-    }
-    if anchor.start_line == 0 || anchor.end_line < anchor.start_line {
-        bail!("change anchor range is invalid");
-    }
-    let identity = decode_path(&anchor.path)?;
-    let file = changes
-        .files
-        .iter()
-        .find(|file| decode_path(&file.path).ok().as_deref() == Some(identity.as_slice()))
-        .context("change anchor path is not present in this version")?;
-    let count = (anchor.end_line - anchor.start_line + 1) as usize;
-    for hunk in &file.hunks {
-        let eligible: Vec<_> = hunk
-            .lines
-            .iter()
-            .filter(|line| line_number(line, anchor.side).is_some())
-            .collect();
-        let Some(first) = eligible
-            .iter()
-            .position(|line| line_number(line, anchor.side) == Some(anchor.start_line))
-        else {
-            continue;
-        };
-        let Some(selected) = eligible.get(first..first.saturating_add(count)) else {
-            continue;
-        };
-        let contiguous = selected.iter().enumerate().all(|(offset, line)| {
-            let expected = anchor.start_line.checked_add(offset as u32);
-            line_number(line, anchor.side) == expected
-        });
-        if contiguous {
-            return Ok(ChangeAnchorDto {
-                path: file.path.clone(),
-                side: anchor.side,
-                start_line: anchor.start_line,
-                end_line: anchor.end_line,
-                hunk_header: hunk.header.clone(),
-                context_before: eligible[first.saturating_sub(2)..first]
-                    .iter()
-                    .map(|line| line.text.clone())
-                    .collect(),
-                selected: selected.iter().map(|line| line.text.clone()).collect(),
-                context_after: eligible[first + count..]
-                    .iter()
-                    .take(2)
-                    .map(|line| line.text.clone())
-                    .collect(),
-            });
-        }
-    }
-    bail!("change anchor does not name a contiguous visible line range")
-}
-
-fn line_number(line: &ChangeLineDto, side: ChangeSideDto) -> Option<u32> {
-    match side {
-        ChangeSideDto::Old => line.old_line,
-        ChangeSideDto::New => line.new_line,
-    }
-}
-
 // --- Branch commits ---------------------------------------------------------
 
 /// List the session's branch commits over its merge-base, newest first,
@@ -2856,18 +2789,90 @@ pub async fn is_change_anchor_stale(
     Ok(true)
 }
 
-/// The relocation half of the placement algorithm: does `selected` occur
-/// exactly once in `lines` (or uniquely, resolved by scoring the recorded
-/// context)? Ambiguous matches stay stale rather than guess.
-fn relocate_lines(
+/// Refresh a stored change anchor to the text that currently renders — the
+/// body-edit staleness remedy: saving a body edit re-reads the range, so the
+/// anchor's recorded text is refreshed to what currently renders and the
+/// badge clears. Content wins first (a unique relocation follows the words);
+/// failing that, the position re-accepts whatever now renders there, because
+/// the editor just re-read exactly that range. `None` when the range no
+/// longer exists: the body edit goes through and re-anchoring remains the
+/// only remedy — a refresh never invents a range.
+pub async fn refresh_change_anchor(
+    work_dir: &Path,
+    base_reference: &str,
+    anchor: &ChangeLineAnchor,
+) -> Result<Option<ChangeLineAnchor>> {
+    let boundary = GitBoundary::load(work_dir).await?;
+    let raw = URL_SAFE_NO_PAD
+        .decode(&anchor.path_bytes)
+        .context("change path identity is not valid base64url")?;
+    validate_path(&raw)?;
+    let side = match anchor.side.as_str() {
+        "old" => ChangeSideDto::Old,
+        "new" => ChangeSideDto::New,
+        other => bail!("unknown anchor side {other:?}"),
+    };
+    if anchor.selected.is_empty() || anchor.end_line < anchor.start_line {
+        return Ok(None);
+    }
+    let sides = resolve_sides(&boundary, base_reference, &ChangeScopeDto::All).await?;
+    let Some(read) = read_side_for(&boundary, &sides, side, &raw).await? else {
+        return Ok(None);
+    };
+    if read.truncated || read.bytes.contains(&0) {
+        return Ok(None);
+    }
+    if count_lines(&read.bytes, false) > MAX_CONTENT_FILE_LINES as u32 {
+        return Ok(None);
+    }
+    let lines = sanitized_lines(&read.bytes);
+    let length = anchor.selected.len();
+    if length == 0 || length > lines.len() {
+        return Ok(None);
+    }
+    // The position the refresh lands on: the old content's unique relocation
+    // when the words merely moved, else the stored position when its range
+    // still exists (the editor re-read exactly that range).
+    let start = relocate_position(
+        &lines,
+        &anchor.selected,
+        &anchor.context_before,
+        &anchor.context_after,
+    )
+    .or(if anchor.end_line as usize <= lines.len() {
+        Some((anchor.start_line - 1) as usize)
+    } else {
+        None
+    });
+    let Some(start) = start else {
+        return Ok(None);
+    };
+    let end = start + length;
+    if end > lines.len() {
+        return Ok(None);
+    }
+    let mut refreshed = anchor.clone();
+    refreshed.start_line = (start + 1) as u32;
+    refreshed.end_line = end as u32;
+    refreshed.context_before = lines[start.saturating_sub(2)..start].to_vec();
+    refreshed.selected = lines[start..end].to_vec();
+    refreshed.context_after = lines[end..(end + 2).min(lines.len())].to_vec();
+    Ok(Some(refreshed))
+}
+
+/// The relocation half of the placement algorithm: where does `selected`
+/// occur in `lines` — exactly once, or uniquely resolved by scoring the
+/// recorded context? Ambiguous matches stay unresolved rather than guess.
+/// The returned position is 0-based.
+fn relocate_position(
     lines: &[String],
     selected: &[String],
     context_before: &[String],
     context_after: &[String],
-) -> bool {
+) -> Option<usize> {
     let length = selected.len();
     if length == 0 || length > lines.len() {
-        return false;
+        return None;
     }
     let mut matches = Vec::new();
     for start in 0..=(lines.len() - length) {
@@ -2879,10 +2884,12 @@ fn relocate_lines(
         }
     }
     match matches.len() {
-        0 | 1 => matches.len() == 1,
+        0 => None,
+        1 => Some(matches[0]),
         _ => {
             // More than one candidate: score each by the recorded context.
             let mut best_score = 0_usize;
+            let mut best_start = 0_usize;
             let mut best_count = 0_usize;
             for &start in &matches {
                 let mut score = 0_usize;
@@ -2905,14 +2912,26 @@ fn relocate_lines(
                 }
                 if score > best_score {
                     best_score = score;
+                    best_start = start;
                     best_count = 1;
                 } else if score == best_score {
                     best_count += 1;
                 }
             }
-            best_score >= 1 && best_count == 1
+            (best_score >= 1 && best_count == 1).then_some(best_start)
         }
     }
+}
+
+/// Does `selected` occur exactly once (or uniquely, resolved by the recorded
+/// context) in `lines`? Ambiguous matches stay stale rather than guess.
+fn relocate_lines(
+    lines: &[String],
+    selected: &[String],
+    context_before: &[String],
+    context_after: &[String],
+) -> bool {
+    relocate_position(lines, selected, context_before, context_after).is_some()
 }
 
 #[cfg(test)]
@@ -2933,60 +2952,6 @@ mod tests {
         assert!(!truncated);
         assert_eq!(hunks[0].lines[1].old_line, Some(3));
         assert_eq!(hunks[0].lines[2].new_line, Some(3));
-
-        let path = path_dto(b"src/a.rs");
-        let changes = ChangeSetDto {
-            version: Some("changes-v1:test".to_string()),
-            base: ChangeBaseDto::Available {
-                reference: "main".to_string(),
-                oid: "base".to_string(),
-            },
-            head_oid: Some("head".to_string()),
-            totals: ChangeTotalsDto::default(),
-            files: vec![ChangeFileDto {
-                status: ChangeFileStatusDto::Modified,
-                path: path.clone(),
-                old_path: None,
-                sources: vec![ChangeSourceDto::Unstaged],
-                additions: Some(2),
-                deletions: Some(1),
-                content,
-                hunks,
-                truncated: false,
-                old_line_count: 0,
-                new_line_count: 0,
-                language: None,
-                generated: false,
-            }],
-            truncated: false,
-            limits: limits(),
-            scope: ChangeScopeDto::All,
-            snapshot_id: None,
-        };
-        let anchor = ChangeAnchorDto {
-            path: ChangePathDto {
-                bytes: path.bytes,
-                display: "spoofed.rs".to_string(),
-            },
-            side: ChangeSideDto::New,
-            start_line: 3,
-            end_line: 4,
-            hunk_header: "@@ spoofed @@".to_string(),
-            context_before: vec!["spoofed before".to_string()],
-            selected: vec!["spoofed selection".to_string()],
-            context_after: vec!["spoofed after".to_string()],
-        };
-        let canonical = validate_anchor(&changes, "changes-v1:test", &anchor).unwrap();
-        assert_eq!(canonical.path.display, "src/a.rs");
-        assert_eq!(canonical.hunk_header, "@@ -2,2 +2,3 @@ fn main() {");
-        assert_eq!(canonical.context_before, vec!["same"]);
-        assert_eq!(canonical.selected, vec!["new", "next"]);
-        assert!(canonical.context_after.is_empty());
-        let wrong_side = ChangeAnchorDto {
-            side: ChangeSideDto::Old,
-            ..anchor
-        };
-        assert!(validate_anchor(&changes, "changes-v1:test", &wrong_side).is_err());
     }
 
     #[test]

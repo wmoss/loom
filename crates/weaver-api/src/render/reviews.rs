@@ -9,14 +9,37 @@ use crate::dto::ReviewDto;
 use crate::operations::reviews;
 use crate::operations::{NoView, Render};
 
+fn summary(review: &ReviewDto) -> String {
+    format!(
+        "review {} · revision {} · {} pending · {} rounds · {} threads",
+        review.id,
+        review.revision,
+        review.pending_count,
+        review.rounds.len(),
+        review.threads.len()
+    )
+}
+
+fn delivery_line(review: &ReviewDto) -> String {
+    match review.rounds.iter().rev().find(|round| {
+        matches!(
+            round.delivery_state.as_str(),
+            "queued" | "delivering" | "retrying" | "failed"
+        )
+    }) {
+        Some(round) => format!(
+            "{} · round {} {}",
+            summary(review),
+            round.round_number,
+            round.delivery_state
+        ),
+        None => summary(review),
+    }
+}
+
 impl Render for reviews::comments::delete::Op {
     fn text(output: &ReviewDto, _: &NoView) -> String {
-        format!(
-            "review {} · draft revision {} · {} comments",
-            output.id,
-            output.draft_revision,
-            output.comments.len()
-        )
+        summary(output)
     }
 }
 
@@ -25,22 +48,13 @@ impl Render for reviews::discard::Op {
         if output.discarded {
             "review discarded".to_string()
         } else {
-            "review was not discarded".to_string()
+            "pending words discarded; the open review's history stays".to_string()
         }
     }
 }
 
-impl Render for reviews::retarget::Op {
+impl Render for reviews::rounds::retry::Op {
     fn text(output: &ReviewDto, _: &NoView) -> String {
-        format!(
-            "review {} targets {} version {} · draft revision {}",
-            output.id, output.subject.key, output.subject.version, output.draft_revision
-        )
-    }
-}
-
-impl Render for reviews::retry_delivery::Op {
-    fn text(output: &ReviewDto, _: &NoView) -> String {
-        format!("review {} · delivery {}", output.id, output.delivery_state)
+        delivery_line(output)
     }
 }

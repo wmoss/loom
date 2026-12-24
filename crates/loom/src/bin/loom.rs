@@ -363,7 +363,7 @@ registered_subcommands!(
     review_command,
     parse_review_command,
     "review",
-    "Draft and submit one coherent artifact review into a session.",
+    "Draft, submit, and follow up on one review envelope per subject.",
     ReviewCmd,
     RegisteredCliCommand::Review
 );
@@ -1030,7 +1030,7 @@ mod tests {
     /// Every `loom review` word still parses, and each reaches the half that
     /// owns it.
     ///
-    /// The bundle is split: five commands come from their operation's
+    /// The bundle is split: four commands come from their operation's
     /// declaration and are dispatched generically, and the rest stay
     /// hand-written because one declaration cannot express what they do. A
     /// command silently changing sides is exactly the drift this catches.
@@ -1095,12 +1095,39 @@ mod tests {
             vec![
                 "loom",
                 "review",
-                "overall",
+                "note",
                 "session-1",
                 "design",
-                "--rev",
-                "3",
                 "overall note",
+            ],
+            vec![
+                "loom",
+                "review",
+                "reply",
+                "4",
+                "9",
+                "--revision",
+                "2",
+                "queued words",
+            ],
+            vec![
+                "loom",
+                "review",
+                "edit-reply",
+                "4",
+                "9",
+                "--revision",
+                "2",
+                "edited reply",
+            ],
+            vec![
+                "loom",
+                "review",
+                "delete-reply",
+                "4",
+                "9",
+                "--revision",
+                "2",
             ],
             vec!["loom", "review", "resolve", "4", "9"],
             vec!["loom", "review", "reopen", "4", "9"],
@@ -1111,7 +1138,8 @@ mod tests {
                 "4",
                 "--revision",
                 "2",
-                "--acknowledge-outdated",
+                "--note",
+                "typed in passing",
             ],
         ] {
             let spelled = args.join(" ");
@@ -1143,12 +1171,8 @@ mod tests {
                 "reviews.discard",
             ),
             (
-                vec!["loom", "review", "retarget", "4", "--revision", "2"],
-                "reviews.retarget",
-            ),
-            (
-                vec!["loom", "review", "retry", "4"],
-                "reviews.retry_delivery",
+                vec!["loom", "review", "retry", "4", "5"],
+                "reviews.rounds.retry",
             ),
         ] {
             let spelled = args.join(" ");

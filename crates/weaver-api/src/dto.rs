@@ -1763,8 +1763,9 @@ pub struct ThreadDto {
 }
 
 // ---------------------------------------------------------------------------
-// Reviews — creator-private draft feedback over versioned artifacts. The
-// generic subject/anchor types are shared with the future changes viewer.
+// Reviews — one envelope per (reviewer, session, subject), carrying pending
+// words and a history of immutable delivered rounds. The generic subject and
+// anchor types are shared with the changes viewer.
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -1786,26 +1787,23 @@ impl std::str::FromStr for ReviewSubjectKindDto {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ReviewAnchorKindDto {
-    Text,
-    Change,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ReviewSubjectDto {
     pub kind: ReviewSubjectKindDto,
-    /// Stable internal artifact envelope id.
+    /// Stable internal subject identity: the artifact envelope id, or the
+    /// branch id for a change-set review — scope-agnostic by design, so all
+    /// scopes share one envelope per reviewer.
     pub id: String,
-    /// Stable public subject key: the artifact name accepted by list/create.
+    /// Stable public subject key: the artifact name accepted by list/create,
+    /// or `"changes"` for a change-set review.
     pub key: String,
     pub label: String,
-    pub version: String,
+    /// The subject's current version, so a client can tell fresh words from
+    /// the snapshot an anchor names without a second call.
     pub current_version: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ArtifactTextAnchorDto {
     pub quote: String,
@@ -1831,6 +1829,9 @@ pub struct ChangeAnchorDto {
     pub side: ChangeSideDto,
     pub start_line: u32,
     pub end_line: u32,
+    /// The hunk header the anchor was validated against, when one was
+    /// rendered; empty for anchors derived from plain file reads.
+    #[serde(default)]
     pub hunk_header: String,
     #[serde(default)]
     pub context_before: Vec<String>,
@@ -1839,6 +1840,8 @@ pub struct ChangeAnchorDto {
     pub context_after: Vec<String>,
 }
 
+/// A comment's stored anchor: quoted text for document comments, a verified
+/// line range for change comments. Overall notes carry no anchor.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum ReviewAnchorDto {
@@ -1852,41 +1855,116 @@ impl From<ArtifactTextAnchorDto> for ReviewAnchorDto {
     }
 }
 
+/// The client's half of a comment anchor: a change scope plus line selection
+/// the server must re-derive before storing, or a quoted document span.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case", tag = "kind", deny_unknown_fields)]
+pub enum CommentAnchorInputDto {
+    /// Positions and text are never trusted: the server re-reads the exact
+    /// snapshot the scope names and verifies the selection's hash.
+    Change(ChangeAnchorInputDto),
+    /// A quoted text span against the artifact revision named by
+    /// `subject_version`.
+    Document(ArtifactTextAnchorDto),
+}
+
+/// A delivered review round: one frozen, immutable batch of words.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct ReviewCommentDto {
+pub struct ReviewRoundDto {
     pub id: i64,
+    pub round_number: i64,
+    pub delivery_key: String,
     pub subject_version: String,
-    pub anchor_kind: ReviewAnchorKindDto,
-    pub anchor: ReviewAnchorDto,
+    /// The exact conversation message this round delivers.
+    pub message: String,
+    pub delivery_state: String,
+    pub delivery_error: Option<String>,
+    pub created_at: String,
+    pub delivered_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewThreadKindDto {
+    Change,
+    Document,
+    Overall,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewAuthorRoleDto {
+    Reviewer,
+    Session,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ReviewReplyDto {
+    pub id: i64,
+    pub thread_id: i64,
+    /// `None` while a reviewer reply is still pending; `Some(round)` once
+    /// frozen. Session replies are visible from creation and carry no round.
+    pub round_id: Option<i64>,
+    pub round_number: Option<i64>,
+    pub author_role: ReviewAuthorRoleDto,
+    pub author: String,
     pub body: String,
-    pub status: String,
     pub created_at: String,
     pub updated_at: String,
 }
 
+/// One threaded word on a review: an anchored comment (pending or delivered)
+/// or a delivered overall note. `round_id: None` marks the reviewer's own
+/// pending draft; every delivered thread is immutable history.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ReviewThreadDto {
+    pub id: i64,
+    pub round_id: Option<i64>,
+    pub round_number: Option<i64>,
+    pub kind: ReviewThreadKindDto,
+    /// The scope lens the comment was drafted under (`all`, `commit:<sha>`,
+    /// `unstaged`), so a card can name the snapshot it was made against.
+    pub scope: String,
+    pub snapshot_label: String,
+    pub subject_version: String,
+    /// `None` for overall notes.
+    pub anchor: Option<ReviewAnchorDto>,
+    pub body: String,
+    /// Authoritative server-computed content staleness: the anchored lines
+    /// still render but no longer hold the text the comment was written
+    /// against. Never blocks submission.
+    pub is_stale: bool,
+    pub resolved: bool,
+    pub resolved_by: Option<String>,
+    pub resolved_at: Option<String>,
+    pub replies: Vec<ReviewReplyDto>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// One review envelope: pending words plus delivered history.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ReviewDto {
     pub id: i64,
     pub session_id: String,
     pub subject: ReviewSubjectDto,
-    pub status: String,
-    pub summary: String,
-    /// Monotonic optimistic revision for the editable draft envelope.
-    pub draft_revision: i64,
-    /// Server-authoritative exact conversation payload preview.
-    pub message: String,
     pub created_by: String,
-    pub outdated: bool,
-    pub acknowledged_outdated: bool,
-    pub delivery_state: String,
-    pub delivery_error: Option<String>,
-    pub delivery_key: String,
+    /// Optimistic-concurrency revision for the creator's pending words.
+    pub revision: i64,
+    /// The creator's pending overall note; empty for anyone else.
+    pub pending_note: String,
+    /// The creator's pending words: the note (when set), pending comments,
+    /// and not-yet-delivered reviewer replies.
+    pub pending_count: u32,
+    /// The exact server-rendered message the next submit would deliver;
+    /// empty for anyone but the creator, and when nothing is pending.
+    pub pending_message: String,
+    /// Delivered rounds, oldest first.
+    pub rounds: Vec<ReviewRoundDto>,
+    /// Comments and delivered overall notes with their replies, oldest first.
+    pub threads: Vec<ReviewThreadDto>,
     pub created_at: String,
     pub updated_at: String,
-    pub submitted_at: Option<String>,
-    pub comments: Vec<ReviewCommentDto>,
-    #[serde(default)]
-    pub legacy: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -2186,7 +2264,7 @@ pub struct CommitsView {
 /// Client input for a change comment anchor. Positions and text from the
 /// client are never trusted: the server re-reads the exact snapshot the
 /// scope names and verifies the selection's hash before storing anything.
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ChangeAnchorInputDto {
     pub scope: ChangeScopeDto,

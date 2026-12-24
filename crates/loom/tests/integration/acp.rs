@@ -4630,16 +4630,12 @@ async fn insert_protected_review(
     let inserted = sqlx::query(
         "INSERT INTO reviews
             (repo_root, branch_id, session_id, subject_kind, subject_id,
-             subject_key, subject_label, subject_version, status, created_by,
-             delivery_state, delivery_key)
-         VALUES (?, ?, ?, 'artifact', ?, 'design', 'design', '1',
-                 'submitted', 'alice', 'delivered', ?)",
+             subject_key, subject_label, created_by)
+         VALUES (?, ?, ?, 'artifact', '1', 'design', 'design', 'alice')",
     )
     .bind(&session.branch.repo_root)
     .bind(&session.branch.id)
     .bind(session_id)
-    .bind(delivery_key)
-    .bind(delivery_key)
     .execute(&ts.state.db)
     .await
     .unwrap();

@@ -361,6 +361,7 @@ pub struct ThreadPatch<'a> {
     pub anchor: Option<&'a ReviewAnchor>,
     pub subject_version: Option<&'a str>,
     pub snapshot_label: Option<&'a str>,
+    pub scope: Option<&'a str>,
 }
 
 /// The result of a submission: the envelope, the frozen round (absent when
@@ -857,6 +858,7 @@ pub async fn update_comment(
         && patch.anchor.is_none()
         && patch.subject_version.is_none()
         && patch.snapshot_label.is_none()
+        && patch.scope.is_none()
     {
         bail!("comment update is empty");
     }
@@ -892,6 +894,9 @@ pub async fn update_comment(
     if let Some(snapshot_label) = patch.snapshot_label {
         validate_bounded(snapshot_label, "comment snapshot label", MAX_LABEL_BYTES)?;
     }
+    if let Some(scope) = patch.scope {
+        validate_bounded(scope, "comment scope", MAX_LABEL_BYTES)?;
+    }
     let anchor_json = match patch.anchor {
         Some(anchor) => anchor.json()?,
         None => current.anchor_json.clone(),
@@ -900,11 +905,13 @@ pub async fn update_comment(
     let now = now_iso();
     let updated = sqlx::query(
         "UPDATE review_threads
-         SET subject_version = ?, snapshot_label = ?, anchor_json = ?, body = ?, updated_at = ?
+         SET subject_version = ?, snapshot_label = ?, scope = ?, anchor_json = ?, body = ?,
+             updated_at = ?
          WHERE id = ? AND review_id = ? AND round_id IS NULL",
     )
     .bind(patch.subject_version.unwrap_or(&current.subject_version))
     .bind(patch.snapshot_label.unwrap_or(&current.snapshot_label))
+    .bind(patch.scope.unwrap_or(&current.scope))
     .bind(&anchor_json)
     .bind(body)
     .bind(&now)
@@ -1229,68 +1236,84 @@ pub async fn submit(
     })
 }
 
-/// Submit inside the caller's transaction. Returns the frozen round plus the
-/// `review_submitted` event, or `None` when there was nothing pending.
-async fn submit_in(
-    tx: &mut crate::db::DbTransaction<'_>,
+/// The exact message the next submit would freeze, for the submission tray's
+/// live preview. Mirrors [`submit_in`] word for word; the one detail a
+/// preview cannot know is the pending note's thread id, which submit mints,
+/// so the preview names the id the next `review_threads` insert will take.
+/// Empty when nothing is pending.
+pub async fn preview_pending_message(
+    db: &Db,
     review_id: i64,
-    creator: &str,
-    expected_revision: i64,
     subject_version: &str,
-) -> Result<Option<(ReviewRound, Event)>> {
-    let review = require_creator_review(tx, review_id, creator, expected_revision).await?;
+) -> Result<String> {
+    let subject_version = subject_version.trim();
+    if subject_version.is_empty() {
+        bail!("the reviewed subject version is required");
+    }
+    let mut tx = crate::db::begin_immediate(db).await?;
+    let review = review_in(&mut *tx, review_id)
+        .await?
+        .ok_or_else(|| anyhow!("review not found"))?;
+    let Some(words) = pending_round_words(&mut tx, &review).await? else {
+        return Ok(String::new());
+    };
+    let note_id: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) + 1 FROM review_threads")
+        .fetch_one(&mut *tx)
+        .await?;
+    let message = render_round_message(&RoundMessageInput {
+        round_number: words.round_number,
+        subject_kind: &review.subject_kind,
+        subject_label: &review.subject_label,
+        subject_version,
+        note: (!words.pending_note.is_empty()).then(|| NoteMessage {
+            id: note_id,
+            body: &words.pending_note,
+        }),
+        comments: words.pending_threads,
+        reply_groups: words.reply_groups,
+        newly_resolved: words.newly_resolved,
+    });
+    Ok(message)
+}
+
+/// The pending words of one submission, gathered under the caller's
+/// transaction: everything [`render_round_message`] needs plus the counts the
+/// freeze step checks. `None` when nothing is pending — the submit is a read.
+struct PendingRoundWords {
+    round_number: i64,
+    pending_note: String,
+    pending_threads: Vec<ReviewThread>,
+    reply_groups: Vec<ReplyMessageGroup>,
+    newly_resolved: Vec<i64>,
+    thread_count: usize,
+}
+
+async fn pending_round_words(
+    tx: &mut crate::db::DbTransaction<'_>,
+    review: &Review,
+) -> Result<Option<PendingRoundWords>> {
     let pending_note = review.pending_note.trim().to_string();
-    let all_threads = threads_in(&mut **tx, review_id).await?;
+    let all_threads = threads_in(&mut **tx, review.id).await?;
     let pending_threads: Vec<ReviewThread> = all_threads
         .iter()
         .filter(|thread| thread.round_id.is_none())
         .cloned()
         .collect();
-    let pending_replies: Vec<ReviewReply> = replies_in(&mut **tx, review_id)
+    let pending_replies: Vec<ReviewReply> = replies_in(&mut **tx, review.id)
         .await?
         .into_iter()
         .filter(|reply| reply.author_role == ROLE_REVIEWER && reply.round_id.is_none())
         .collect();
     if pending_note.is_empty() && pending_threads.is_empty() && pending_replies.is_empty() {
-        // A resubmit with nothing pending is a read, not an error or a
-        // duplicate delivery.
         return Ok(None);
     }
 
-    let now = now_iso();
     let round_number: i64 = sqlx::query_scalar(
         "SELECT COALESCE(MAX(round_number), 0) + 1 FROM review_rounds WHERE review_id = ?",
     )
-    .bind(review_id)
+    .bind(review.id)
     .fetch_one(&mut **tx)
     .await?;
-
-    // The note becomes its own `overall` thread now, so it inherits replies,
-    // resolution, and reply-by-id exactly like any other thread — and counts
-    // against the same per-review thread ceiling.
-    let note = if pending_note.is_empty() {
-        None
-    } else {
-        if all_threads.len() >= MAX_COMMENTS_PER_REVIEW as usize {
-            bail!("a review may contain at most {MAX_COMMENTS_PER_REVIEW} threads");
-        }
-        let inserted = insert_thread(
-            &mut **tx,
-            review_id,
-            ThreadRow {
-                kind: KIND_OVERALL,
-                scope: "",
-                snapshot_label: "",
-                subject_version,
-                anchor_json: "{}",
-                body: &pending_note,
-                round_id: None,
-            },
-            &now,
-        )
-        .await?;
-        Some(inserted)
-    };
 
     // Group the frozen reviewer replies under the delivered threads they answer.
     let by_id: HashMap<i64, ReviewThread> = all_threads
@@ -1325,12 +1348,67 @@ async fn submit_in(
            AND round_id IS NOT NULL
          ORDER BY id",
     )
-    .bind(review_id)
+    .bind(review.id)
     .fetch_all(&mut **tx)
     .await?;
 
-    let message = render_round_message(&RoundMessageInput {
+    Ok(Some(PendingRoundWords {
         round_number,
+        pending_note,
+        pending_threads,
+        reply_groups,
+        newly_resolved,
+        thread_count: by_id.len(),
+    }))
+}
+
+/// Submit inside the caller's transaction. Returns the frozen round plus the
+/// `review_submitted` event, or `None` when there was nothing pending.
+async fn submit_in(
+    tx: &mut crate::db::DbTransaction<'_>,
+    review_id: i64,
+    creator: &str,
+    expected_revision: i64,
+    subject_version: &str,
+) -> Result<Option<(ReviewRound, Event)>> {
+    let review = require_creator_review(tx, review_id, creator, expected_revision).await?;
+    let Some(words) = pending_round_words(tx, &review).await? else {
+        // A resubmit with nothing pending is a read, not an error or a
+        // duplicate delivery.
+        return Ok(None);
+    };
+
+    let now = now_iso();
+
+    // The note becomes its own `overall` thread now, so it inherits replies,
+    // resolution, and reply-by-id exactly like any other thread — and counts
+    // against the same per-review thread ceiling.
+    let note = if words.pending_note.is_empty() {
+        None
+    } else {
+        if words.thread_count >= MAX_COMMENTS_PER_REVIEW as usize {
+            bail!("a review may contain at most {MAX_COMMENTS_PER_REVIEW} threads");
+        }
+        let inserted = insert_thread(
+            &mut **tx,
+            review_id,
+            ThreadRow {
+                kind: KIND_OVERALL,
+                scope: "",
+                snapshot_label: "",
+                subject_version,
+                anchor_json: "{}",
+                body: &words.pending_note,
+                round_id: None,
+            },
+            &now,
+        )
+        .await?;
+        Some(inserted)
+    };
+
+    let message = render_round_message(&RoundMessageInput {
+        round_number: words.round_number,
         subject_kind: &review.subject_kind,
         subject_label: &review.subject_label,
         subject_version,
@@ -1338,9 +1416,9 @@ async fn submit_in(
             id: thread.id,
             body: &thread.body,
         }),
-        comments: pending_threads,
-        reply_groups,
-        newly_resolved,
+        comments: words.pending_threads,
+        reply_groups: words.reply_groups,
+        newly_resolved: words.newly_resolved,
     });
 
     // Freeze the batch: fresh identity, exact message, queued for delivery.
@@ -1352,7 +1430,7 @@ async fn submit_in(
          RETURNING {ROUND_COLUMNS}"
     ))
     .bind(review_id)
-    .bind(round_number)
+    .bind(words.round_number)
     .bind(subject_version)
     .bind(&message)
     .bind(&now)
@@ -2636,6 +2714,7 @@ mod tests {
                 anchor: Some(&reanchored),
                 subject_version: Some("def5678"),
                 snapshot_label: None,
+                scope: None,
             },
         )
         .await
@@ -2665,6 +2744,7 @@ mod tests {
                 anchor: None,
                 subject_version: None,
                 snapshot_label: None,
+                scope: None,
             },
         )
         .await
@@ -2811,6 +2891,7 @@ mod tests {
                 body: None,
                 subject_version: None,
                 snapshot_label: None,
+                scope: None,
             },
         )
         .await
@@ -2831,6 +2912,7 @@ mod tests {
                 anchor: None,
                 subject_version: Some("   "),
                 snapshot_label: None,
+                scope: None,
             },
         )
         .await
@@ -2850,6 +2932,7 @@ mod tests {
                 anchor: Some(&reanchored),
                 subject_version: Some("def5678"),
                 snapshot_label: None,
+                scope: None,
             },
         )
         .await

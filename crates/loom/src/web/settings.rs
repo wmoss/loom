@@ -15,6 +15,7 @@ const PERSONAL_PREFERENCE_KEYS: &[&str] = &[
     "terminal.theme",
     "terminal.font",
     "terminal.font_size",
+    "review.diff_layout",
     "workbench.status_filter",
     "workbench.attention_filter",
     "workbench.creator_filter",

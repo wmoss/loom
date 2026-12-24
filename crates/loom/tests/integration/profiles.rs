@@ -263,7 +263,9 @@ async fn profile_and_mcp_rest_journey() {
         .await
         .unwrap();
     assert_eq!(stock["restricted"], true);
-    assert_eq!(stock["mcp_access"]["groups"], json!(["github"]));
+    // The work profile answers code reviews too: the `review` group confers
+    // exactly the reviewed session's read and reply tools.
+    assert_eq!(stock["mcp_access"]["groups"], json!(["github", "review"]));
     assert!(stock["env"].as_array().unwrap().is_empty());
 
     let registry = ts.client.post("/api/mcps/get", json!({})).await.unwrap();
