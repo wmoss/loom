@@ -131,6 +131,34 @@
   --agent: #6f5484; /* dusk plum — model / AI identity accent */
   --agent-soft: #e7e0e9; /* plum wash */
   --agent-line: #9880a8; /* plum dot / hairline */
+
+  /* Syntax highlight pigments — the same naturalist's plate, one muted
+     pigment per semantic token class, tuned for the warm stone code surface
+     (`--code`). Defined for every `HighlightClassDto` the server emits, so a
+     theme flip is instant with zero re-read: the spans carry classes, the
+     palette carries color. */
+  --hl-keyword: #7c4a8d; /* plum ink — control flow */
+  --hl-string: #59703f; /* sage — literals */
+  --hl-comment: #8c8574; /* greige marginalia */
+  --hl-number: #3d6b76; /* slate-teal */
+  --hl-type: #8a5a28; /* burnt umber — types */
+  --hl-function: #345b7d; /* iron-gall — calls */
+  --hl-variable: #26221a; /* plain ink */
+  --hl-constant: #90621a; /* ochre — constants */
+  --hl-tag: #8f342c; /* oxblood — markup tags */
+  --hl-attribute: #6b7a3f; /* olive — markup attributes */
+  --hl-operator: #5f584b; /* muted */
+  --hl-punctuation: #7c7466; /* between muted and faint */
+  --hl-meta: #5f584b; /* muted — preprocessor / directives */
+
+  /* Intra-line word-diff emphasis — the exact words that changed on a paired
+     deletion/addition line, a stronger wash than the row tint so the words
+     read at a glance without another hue entering the palette: deletion leans
+     on the oxblood axis, addition on the sage axis. */
+  --diff-word-del-bg: #eed9d0;
+  --diff-word-del-fg: #7c2d26;
+  --diff-word-add-bg: #dde0c3;
+  --diff-word-add-fg: #4c6136;
 }
 
 /* Terminal-first application chrome. This is a presentation layer over the
@@ -395,6 +423,29 @@
   --agent: #a98cc0; /* dusk plum — model / AI identity accent */
   --agent-soft: #2f234533; /* plum @ ~20% */
   --agent-line: #8b6fa8; /* plum dot / hairline */
+
+  /* Syntax highlight pigments, lifted for the warm charcoal code surface
+     (`--code` #141210). Same classes as light; only the palette moves. */
+  --hl-keyword: #a98cc0;
+  --hl-string: #8fa877;
+  --hl-comment: #726a5c;
+  --hl-number: #6fa0aa;
+  --hl-type: #d0a35c;
+  --hl-function: #7ea6c6;
+  --hl-variable: #e9e3d6;
+  --hl-constant: #c99433;
+  --hl-tag: #c76a5c;
+  --hl-attribute: #a3b57c;
+  --hl-operator: #a49b8b;
+  --hl-punctuation: #8a8171;
+  --hl-meta: #a49b8b;
+
+  /* Word-diff washes: low-alpha pigment tints so they read as a faint glow
+     on the recessed dark code surface, never a slab. */
+  --diff-word-del-bg: #c76a5c2e;
+  --diff-word-del-fg: #e8b3aa;
+  --diff-word-add-bg: #8fa8772e;
+  --diff-word-add-fg: #c4d6ae;
 }
 
 /* The terminal workbench's dark palette: a restrained phosphor console rather
@@ -438,6 +489,30 @@
   --agent: #b59be7;
   --agent-soft: #2c205055;
   --agent-line: #9175cf;
+
+  /* Syntax highlight pigments for the phosphor console's near-black code
+     plane (`--code` #050906) — muted enough to stay an instrument, with the
+     plum/teal/ochre triad carrying structure. Plain-render lines stay
+     `--code-fg`; the green accent is never a token color, so live focus keeps
+     its reserved meaning. */
+  --hl-keyword: #b59be7;
+  --hl-string: #8fcfa4;
+  --hl-comment: #5a7a68;
+  --hl-number: #69cbd0;
+  --hl-type: #e8b04d;
+  --hl-function: #7fc9e8;
+  --hl-variable: #d2e7da;
+  --hl-constant: #f0c674;
+  --hl-tag: #ff7182;
+  --hl-attribute: #b5c98a;
+  --hl-operator: #8ca99a;
+  --hl-punctuation: #7d9a8b;
+  --hl-meta: #8ca99a;
+
+  --diff-word-del-bg: #ff718226;
+  --diff-word-del-fg: #ffb3bc;
+  --diff-word-add-bg: #65d69b26;
+  --diff-word-add-fg: #a8e8c8;
 
   background-color: var(--canvas);
   background-image: linear-gradient(to bottom, rgb(72 213 151 / 2%) 1px, transparent 1px);
@@ -680,4 +755,70 @@ body {
     opacity: 0.5;
     cursor: default;
   }
+}
+
+/* ── Review diff syntax tokens ──────────────────────────────────────────────
+   Semantic highlighting for the code review surface. The server tokenizes
+   every diff and expanded-context line (regardless of file size) into
+   `HighlightSpanDto` spans carrying a `HighlightClassDto`; the browser only
+   slices `text` by UTF-16 offsets and wraps each segment in the matching
+   class below. Color lives entirely in the `--hl-*` custom properties, which
+   are redefined per palette above — so a light/dark flip is instant, with
+   zero re-fetch, and highlighting survives in-place snapshot refreshes
+   (docs/loom-ui.md "Visual system"; spec §11). A line whose tokens are
+   `null` renders plain in `--code-fg`: correct over coverage, never wrong. */
+.hl-keyword {
+  color: var(--hl-keyword);
+}
+.hl-string {
+  color: var(--hl-string);
+}
+.hl-comment {
+  color: var(--hl-comment);
+  font-style: italic;
+}
+.hl-number {
+  color: var(--hl-number);
+}
+.hl-type {
+  color: var(--hl-type);
+}
+.hl-function {
+  color: var(--hl-function);
+}
+.hl-variable {
+  color: var(--hl-variable);
+}
+.hl-constant {
+  color: var(--hl-constant);
+}
+.hl-tag {
+  color: var(--hl-tag);
+}
+.hl-attribute {
+  color: var(--hl-attribute);
+}
+.hl-operator {
+  color: var(--hl-operator);
+}
+.hl-punctuation {
+  color: var(--hl-punctuation);
+}
+.hl-meta {
+  color: var(--hl-meta);
+}
+
+/* Intra-line word-diff emphasis: the exact words that changed on a paired
+   deletion/addition line (`InlineChangeSpanDto`, rendered by slicing the
+   same UTF-16 offsets). A quiet wash + tint over the row's own background —
+   stronger than the diff row tint, calmer than a highlighter. */
+.diff-word-del {
+  background: var(--diff-word-del-bg);
+  color: var(--diff-word-del-fg);
+  border-radius: 1px;
+}
+.diff-word-add {
+  background: var(--diff-word-add-bg);
+  color: var(--diff-word-add-fg);
+  border-radius: 1px;
 }
