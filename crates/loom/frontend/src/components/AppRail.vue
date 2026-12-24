@@ -139,7 +139,9 @@ const mobileMoreMain = computed(() => mobileMain.value.filter((item) => item.to 
 const mobileMoreActive = computed(
   () =>
     (sessionMode.value &&
-      ['terminal', 'changes', 'shells'].includes(mobileSessionNavigation.value?.active ?? '')) ||
+      ['terminal', 'commits', 'review', 'shells'].includes(
+        mobileSessionNavigation.value?.active ?? '',
+      )) ||
     (!sessionMode.value && (route.path.startsWith('/settings') || route.path.startsWith('/shell'))),
 );
 
@@ -250,11 +252,20 @@ onBeforeUnmount(() => closeMore());
           <button
             type="button"
             class="min-h-11 rounded border border-line bg-input px-3 py-2 text-left text-sm text-fg"
-            data-testid="mobile-session-changes"
-            @click="selectSessionSurface('changes')"
+            data-testid="mobile-session-review"
+            @click="selectSessionSurface('review')"
           >
-            <span class="block font-medium">Changes</span>
+            <span class="block font-medium">Code Review</span>
             <span class="block text-2xs text-faint">Review the branch diff</span>
+          </button>
+          <button
+            type="button"
+            class="min-h-11 rounded border border-line bg-input px-3 py-2 text-left text-sm text-fg"
+            data-testid="mobile-session-commits"
+            @click="selectSessionSurface('commits')"
+          >
+            <span class="block font-medium">Commits</span>
+            <span class="block text-2xs text-faint">Branch commits over the merge-base</span>
           </button>
           <button
             v-if="mobileSessionNavigation?.protocol === 'terminal'"

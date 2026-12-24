@@ -20,8 +20,11 @@ const props = withDefaults(
     saving?: boolean;
     /** A save error from the parent; the text stays editable for retry. */
     error?: string;
+    /** Text restored from a previous instance (a composer kept across a
+     *  snapshot refresh); the panel mirrors typing back via `textChange`. */
+    initialText?: string;
   }>(),
-  { saving: false, error: '' },
+  { saving: false, error: '', initialText: '' },
 );
 
 const emit = defineEmits<{
@@ -31,9 +34,11 @@ const emit = defineEmits<{
   cancel: [];
   /** The composer's unsaved-draft state changed (drives the tray's warning). */
   dirtyChange: [dirty: boolean];
+  /** Every keystroke, mirrored to the panel so a refresh never loses a word. */
+  textChange: [text: string];
 }>();
 
-const text = ref('');
+const text = ref(props.initialText);
 
 const location = computed(() => {
   const range =
@@ -59,6 +64,11 @@ function save() {
   if (!body || props.saving) return;
   emit('save', body);
 }
+
+function onInput(event: Event) {
+  text.value = (event.target as HTMLTextAreaElement).value;
+  emit('textChange', text.value);
+}
 </script>
 
 <template>
@@ -78,11 +88,12 @@ function save() {
       </span>
     </div>
     <textarea
-      v-model="text"
+      :value="text"
       rows="3"
       class="w-full resize-y rounded border border-line bg-input p-1.5 text-xs text-fg outline-none focus:border-accent"
       data-testid="review-composer-textarea"
       aria-label="Comment body"
+      @input="onInput"
       @keydown.ctrl.enter.prevent="save"
       @keydown.meta.enter.prevent="save"
     ></textarea>
