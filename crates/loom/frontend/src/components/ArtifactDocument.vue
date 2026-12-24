@@ -4,7 +4,9 @@ import {
   h,
   isVNode,
   nextTick,
+  onActivated,
   onBeforeUnmount,
+  onDeactivated,
   onMounted,
   ref,
   watch,
@@ -194,6 +196,11 @@ const ownReview = computed(
 );
 /** Every pending word the caller has on this document — the quick-send gate. */
 const pendingWords = computed(() => ownReview.value?.pending_count ?? 0);
+/** The tray's note composer holds typed words the server has not seen yet;
+ *  quick-send must not be offered while it is dirty. */
+const trayNoteDirty = ref(false);
+/** A review is in progress once any pending words exist or a note is dirty. */
+const reviewInProgress = computed(() => pendingWords.value > 0 || trayNoteDirty.value);
 
 const reviewSubject = computed(() => ({
   kind: 'artifact' as const,
@@ -276,11 +283,23 @@ const REVIEW_EVENT_KINDS = [
 
 function onReviewEvent(event: unknown): void {
   const data = (
-    event as { data?: { session_id?: string; subject?: { kind?: string; key?: string } } } | null
+    event as {
+      data?: {
+        session_id?: string;
+        subject_kind?: string;
+        subject_key?: string;
+        subject?: { kind?: string; key?: string };
+      };
+    } | null
   )?.data;
   if (data?.session_id && data.session_id !== props.id) return;
-  if (data?.subject?.kind && data.subject.kind !== 'artifact') return;
-  if (data?.subject?.key && data.subject.key !== props.artifactName) return;
+  // `review_submitted` nests the subject; `review_delivery`, `review_reply`,
+  // and `review_resolved` carry it flat — read both spellings so an
+  // unrelated artifact's traffic never costs this surface a refresh.
+  const kind = data?.subject?.kind ?? data?.subject_kind;
+  const key = data?.subject?.key ?? data?.subject_key;
+  if (kind && kind !== 'artifact') return;
+  if (key && key !== props.artifactName) return;
   scheduleRefresh();
 }
 
@@ -446,6 +465,7 @@ const selectionButton = ref<{
   left: number;
 } | null>(null);
 const buttonEl = ref<HTMLElement | null>(null);
+const noteHistoryRef = ref<InstanceType<typeof ReviewNoteHistory> | null>(null);
 
 function updateSelectionButton() {
   const root = body.value;
@@ -653,6 +673,8 @@ function onArticleClick(event: MouseEvent) {
 async function focusComment(threadId: number) {
   activeId.value = threadId;
   openThread(threadId);
+  // A wayfinding jump must open even a note the person folded by hand.
+  noteHistoryRef.value?.openNote(threadId);
   await nextTick();
   const scroller = scrollerEl.value;
   if (!scroller) return;
@@ -764,7 +786,7 @@ async function savePendingComment() {
 async function sendPendingComment() {
   const text = pendingDraft.value.trim();
   if (!pending.value || !text || savingComment.value) return;
-  if (pendingWords.value > 0) {
+  if (reviewInProgress.value) {
     composerError.value = 'A review is already in progress — add this comment to it.';
     return;
   }
@@ -847,6 +869,10 @@ function tracked<T>(fn: () => Promise<T>): Promise<T> {
   const run: Promise<T> = fn().finally(() => {
     if (inFlight === run) inFlight = null;
   });
+  // The caller awaits `run` inside its own try/catch; this branch only
+  // absorbs the rejection if a future caller forgets, so an in-flight
+  // mutation can never surface as an unhandled rejection.
+  run.catch(() => {});
   inFlight = run;
   return run;
 }
@@ -854,6 +880,8 @@ function tracked<T>(fn: () => Promise<T>): Promise<T> {
 async function prepareLayoutSwap(): Promise<boolean> {
   layoutDepth += 1;
   if (layoutDepth > 1) return true; // nested under a swap already in charge
+  // An empty selection composer is safe to drop; typed words never are.
+  if (pending.value && pendingDraft.value.trim() === '') closeComposer();
   if (pending.value) {
     composerError.value = 'Add or cancel this pending comment before changing the layout.';
     await nextTick();
@@ -869,10 +897,20 @@ async function prepareLayoutSwap(): Promise<boolean> {
   layoutReturnFocus?.blur();
   layoutBusy.value = true;
   try {
-    if (inFlight) await inFlight; // the mutation's own path surfaces failures
-  } finally {
-    persistScroll();
+    if (inFlight) await inFlight;
+  } catch {
+    // A parent-owned mutation failed; its own flow already surfaced the
+    // error. Release the freeze and refuse the swap — never wedge the
+    // host's layout guard.
+    layoutBusy.value = false;
+    layoutDepth -= 1;
+    const restore = layoutReturnFocus;
+    layoutReturnFocus = null;
+    await nextTick();
+    if (restore?.isConnected) restore.focus();
+    return false;
   }
+  persistScroll();
   return true;
 }
 
@@ -894,6 +932,14 @@ function refreshPrivateDraft() {
 
 let eventsHandle: SessionEventsHandle | null = null;
 
+function openEvents() {
+  const handle = openSessionEvents(props.id);
+  for (const kind of REVIEW_EVENT_KINDS) handle.on(kind, onReviewEvent);
+  handle.on('artifact_written', onArtifactWritten);
+  handle.onOpen(() => scheduleRefresh());
+  return handle;
+}
+
 onMounted(() => {
   activeScrollKey = scrollKey();
   void restoreScroll(activeScrollKey);
@@ -904,11 +950,22 @@ onMounted(() => {
   // Live freshness over the multiplexed per-session stream (§10): review
   // activity from anywhere re-snapshots this surface, and every (re)connect
   // re-snapshots too because the stream is live-only.
-  eventsHandle = openSessionEvents(props.id);
-  for (const kind of REVIEW_EVENT_KINDS) eventsHandle.on(kind, onReviewEvent);
-  eventsHandle.on('artifact_written', onArtifactWritten);
-  eventsHandle.onOpen(() => scheduleRefresh());
+  eventsHandle = openEvents();
   void loadReviews();
+});
+
+// A kept-alive tab swap hides this surface without unmounting it: drop the
+// subscription while away (no hidden-surface refresh churn) and re-open
+// with a fresh snapshot on return — the stream is live-only, so anything
+// missed while deactivated arrives with the re-snapshot.
+onDeactivated(() => {
+  eventsHandle?.close();
+  eventsHandle = null;
+});
+
+onActivated(() => {
+  if (!eventsHandle) eventsHandle = openEvents();
+  scheduleRefresh();
 });
 
 onBeforeUnmount(() => {
@@ -1015,7 +1072,7 @@ function renderFoldedMarker(markerKey: string, folded: ThreadEntry[]): VNode {
 }
 
 function renderComposer(): VNode {
-  const reviewing = pendingWords.value > 0;
+  const reviewing = reviewInProgress.value;
   const actions = reviewing
     ? [
         h(
@@ -1224,7 +1281,12 @@ const DocBody = () => {
            order, then the scope-agnostic submission tray with the single
            overall-note composer. -->
       <div class="mx-auto max-w-3xl px-6 pt-4">
-        <ReviewNoteHistory :reviews="reviews" :operator="operator" @updated="replaceReview" />
+        <ReviewNoteHistory
+          ref="noteHistoryRef"
+          :reviews="reviews"
+          :operator="operator"
+          @updated="replaceReview"
+        />
         <ReviewSubmissionTray
           class="mb-2 mt-2"
           :review="ownReview"
@@ -1232,6 +1294,7 @@ const DocBody = () => {
           :subject="reviewSubject"
           :unsaved-composer-count="pending && pendingDraft.trim() !== '' ? 1 : 0"
           @updated="replaceReview"
+          @note-dirty-change="trayNoteDirty = $event"
           @discarded="onTrayDiscarded"
           @submitted="onTraySubmitted"
           @focus-comment="(thread: ReviewThread) => void focusComment(thread.id)"

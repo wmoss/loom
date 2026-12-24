@@ -44,6 +44,9 @@ const props = withDefaults(
 const emit = defineEmits<{
   /** A mutation produced a fresh envelope (note saves, retries, submits…). */
   updated: [review: Review];
+  /** The note composer's dirty state changed — a dirty note is typed words
+   *  the server has not seen yet, so surfaces gate quick-send on it. */
+  noteDirtyChange: [dirty: boolean];
   /** All pending words were discarded; the parent should re-list. */
   discarded: [reviewId: number];
   /** A round was frozen and queued for delivery. */
@@ -89,6 +92,10 @@ function scheduleAutosave() {
 watch(note, () => {
   if (noteDirty.value) scheduleAutosave();
 });
+
+// Report the composer's dirty state as it flips: the host surfaces gate
+// quick-send on it (a typed note is words a send-at-once would strand).
+watch(noteDirty, (dirty) => emit('noteDirtyChange', dirty));
 
 /** Persist the note now (autosave tick, blur, or the pre-submit flush).
  *  Resolves with the fresh envelope a save produced, if one did. */

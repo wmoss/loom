@@ -68,6 +68,17 @@ function toggle(id: number) {
   else next.add(id);
   openIds.value = next;
 }
+
+/** Open one note's card on demand (a wayfinding jump), even when the person
+ *  had folded it by hand. */
+function openNote(id: number) {
+  if (openIds.value.has(id)) return;
+  const next = new Set(openIds.value);
+  next.add(id);
+  openIds.value = next;
+}
+
+defineExpose({ openNote });
 </script>
 
 <template>
