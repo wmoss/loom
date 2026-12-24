@@ -13,6 +13,7 @@ pub mod client_context;
 pub mod ctx;
 pub mod env_policy;
 pub mod envfile;
+pub mod highlight;
 pub mod launch_gate;
 pub mod links;
 pub mod logs;

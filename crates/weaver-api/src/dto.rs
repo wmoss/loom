@@ -1938,6 +1938,14 @@ pub struct ChangeLineDto {
     pub old_line: Option<u32>,
     pub new_line: Option<u32>,
     pub text: String,
+    /// Semantic syntax highlight spans over `text`, in UTF-16 code-unit
+    /// offsets; `None` renders the line plain (never wrongly highlighted).
+    #[serde(default)]
+    pub tokens: Option<Vec<HighlightSpanDto>>,
+    /// Intra-line word-diff emphasis spans over `text`, in UTF-16 code-unit
+    /// offsets: the exact words that changed on a paired deletion/addition.
+    #[serde(default)]
+    pub changed_spans: Vec<InlineChangeSpanDto>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
@@ -1958,6 +1966,19 @@ pub struct ChangeFileDto {
     pub content: ChangeContentDto,
     pub hunks: Vec<ChangeHunkDto>,
     pub truncated: bool,
+    /// Total lines in the old version, so the UI knows exact expand bounds.
+    #[serde(default)]
+    pub old_line_count: u32,
+    /// Total lines in the new version, so the UI knows exact expand bounds.
+    #[serde(default)]
+    pub new_line_count: u32,
+    /// Highlight language name (e.g. `Rust`, `TypeScript`) when detected.
+    #[serde(default)]
+    pub language: Option<String>,
+    /// True for lockfiles, minified, and other generated files, so large
+    /// generated files start collapsed in the file rail.
+    #[serde(default)]
+    pub generated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -2015,6 +2036,149 @@ pub struct ChangeSetDto {
     pub files: Vec<ChangeFileDto>,
     pub truncated: bool,
     pub limits: ChangeLimitsDto,
+    /// The scope this change set was rendered from: the branch's whole state
+    /// (`all`, default), one commit's own changes (`commit`), or the
+    /// working tree's unstaged edits (`unstaged`).
+    #[serde(default)]
+    pub scope: ChangeScopeDto,
+    /// Identity of the snapshot the words were rendered against — content
+    /// hashed, never revision keyed, so a no-op refresh is detectable.
+    #[serde(default)]
+    pub snapshot_id: Option<String>,
+}
+
+/// Which slice of a session's git work a change view names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub enum ChangeScopeDto {
+    /// The branch's whole state versus its merge-base, plus untracked files.
+    #[default]
+    All,
+    /// One commit's own changes alone, diffed against its first parent.
+    Commit { sha: String },
+    /// The working tree's edits that are not yet staged, plus untracked.
+    Unstaged,
+}
+
+/// A semantic highlight class; the frontend maps each to a `hl-*` CSS token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HighlightClassDto {
+    Keyword,
+    String,
+    Comment,
+    Number,
+    Type,
+    Function,
+    Variable,
+    Constant,
+    Tag,
+    Attribute,
+    Operator,
+    Punctuation,
+    Meta,
+}
+
+/// One semantic token span over a diff or content line.
+///
+/// `start` and `end` are **UTF-16 code-unit offsets**, so the browser slices
+/// `text` directly (`text.slice(span.start, span.end)`) with zero UTF-8
+/// mismatch bugs on Unicode or emoji.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct HighlightSpanDto {
+    pub start: u32,
+    pub end: u32,
+    pub cls: HighlightClassDto,
+}
+
+/// One intra-line word-diff emphasis span: the exact words that changed on a
+/// paired deletion/addition line. UTF-16 code-unit offsets, like
+/// [`HighlightSpanDto`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct InlineChangeSpanDto {
+    pub start: u32,
+    pub end: u32,
+}
+
+/// One rendered line of on-demand file content with exact full-file
+/// highlight tokens.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ContentLineDto {
+    /// 1-based line number on the requested side.
+    pub line_number: u32,
+    pub text: String,
+    /// `None` renders the line plain.
+    #[serde(default)]
+    pub tokens: Option<Vec<HighlightSpanDto>>,
+}
+
+/// On-demand file content: an expanded line range of one file's side, or the
+/// full diff hunks of a previously truncated file.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ChangeFileContentDto {
+    pub path: ChangePathDto,
+    pub scope: ChangeScopeDto,
+    pub side: ChangeSideDto,
+    /// Expanded context lines; empty when `hunks` is present.
+    #[serde(default)]
+    pub lines: Vec<ContentLineDto>,
+    /// Total lines in the file on the requested side (exact expand bounds).
+    #[serde(default)]
+    pub total_line_count: u32,
+    #[serde(default)]
+    pub language: Option<String>,
+    pub content: ChangeContentDto,
+    /// Full diff hunks for this one file, present only in full-diff mode.
+    #[serde(default)]
+    pub hunks: Option<Vec<ChangeHunkDto>>,
+    /// True when the requested range or the file's diff was bounded.
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// One commit on the session's branch, as the commits list shows it.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct CommitItemDto {
+    pub sha: String,
+    pub short_sha: String,
+    pub subject: String,
+    /// Full commit message body (minus the subject), unfolded on request.
+    #[serde(default)]
+    pub body: String,
+    pub author_name: String,
+    pub author_email: String,
+    /// ISO-8601 author date.
+    pub authored_at: String,
+}
+
+/// The session's branch commits over its merge-base.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct CommitsView {
+    pub base: ChangeBaseDto,
+    #[serde(default)]
+    pub commits: Vec<CommitItemDto>,
+    /// Exact count of commits over the merge-base, whether or not they all
+    /// were returned.
+    pub total_count: u32,
+    /// True when `commits` was bounded below `total_count`.
+    pub truncated: bool,
+}
+
+/// Client input for a change comment anchor. Positions and text from the
+/// client are never trusted: the server re-reads the exact snapshot the
+/// scope names and verifies the selection's hash before storing anything.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ChangeAnchorInputDto {
+    pub scope: ChangeScopeDto,
+    /// URL-safe base64 of the exact repo-relative Git path bytes.
+    pub path_bytes: String,
+    pub side: ChangeSideDto,
+    pub start_line: u32,
+    pub end_line: u32,
+    /// Hex SHA-256 of the `\n`-joined selected lines as observed by the
+    /// reviewer.
+    pub expected_text_hash: String,
 }
 
 /// One watch, as the API exposes it. The JSON-bearing columns (`trigger`,
