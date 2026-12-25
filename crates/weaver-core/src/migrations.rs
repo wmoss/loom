@@ -537,11 +537,11 @@ mod tests {
             .is_empty());
     }
 
-    /// Migration 16 shipped the legacy single-shot review shape; 22 drops and
-    /// recreates the review tables for the conversational model. Everything
-    /// unrelated survives, and the artifact id sequence — created by 16 and
-    /// still the allocator of immutable review subject identities — is kept
-    /// with its value intact.
+    /// Migration 16 shipped the legacy single-shot review shape; 22 renames
+    /// those tables aside as `*_legacy_v1` backups and creates the new tables
+    /// for the conversational model. Everything unrelated survives, and the
+    /// artifact id sequence — created by 16 and still the allocator of
+    /// immutable review subject identities — is kept with its value intact.
     #[tokio::test]
     async fn code_review_v2_replaces_the_legacy_review_tables() {
         let pool = empty_pool().await;
@@ -568,7 +568,8 @@ mod tests {
             }
             STREAM.stamp(&pool, *version, name).await.unwrap();
         }
-        // A pre-v22 database carries legacy review rows that must be dropped.
+        // A pre-v22 database carries legacy review rows that are preserved in
+        // the `*_legacy_v1` backup tables rather than dropped.
         sqlx::query(
             "INSERT INTO reviews
                 (repo_root, branch_id, session_id, subject_kind, subject_id, subject_key,
@@ -597,20 +598,52 @@ mod tests {
                 .unwrap();
         assert_eq!(versions, all_versions());
 
-        // The legacy single-shot tables are gone; the new model is in place.
+        // The legacy single-shot tables are renamed aside as backups; the new
+        // model is in place under the active names.
         assert!(
             table_columns(&pool, "review_comments")
                 .await
                 .unwrap()
                 .is_empty(),
-            "legacy review_comments must be dropped"
+            "legacy review_comments must be renamed aside"
         );
         assert!(
             table_columns(&pool, "review_delivery_outbox")
                 .await
                 .unwrap()
                 .is_empty(),
-            "legacy review_delivery_outbox must be dropped"
+            "legacy review_delivery_outbox must be renamed aside"
+        );
+        for backup in [
+            "reviews_legacy_v1",
+            "review_comments_legacy_v1",
+            "review_delivery_outbox_legacy_v1",
+        ] {
+            assert!(
+                !table_columns(&pool, backup).await.unwrap().is_empty(),
+                "backup table {backup} must exist"
+            );
+        }
+        let backed_up_review: String =
+            sqlx::query_scalar("SELECT delivery_key FROM reviews_legacy_v1 WHERE id = 1")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(backed_up_review, "review:legacy");
+        let backed_up_comment: String =
+            sqlx::query_scalar("SELECT body FROM review_comments_legacy_v1 WHERE review_id = 1")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(backed_up_comment, "legacy body");
+        let fk_violations: Vec<(String, i64, String, i64)> =
+            sqlx::query_as("PRAGMA foreign_key_check")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert!(
+            fk_violations.is_empty(),
+            "renaming legacy tables must keep foreign keys valid: {fk_violations:?}"
         );
         let review_columns = table_columns(&pool, "reviews").await.unwrap();
         for expected in ["subject_id", "revision", "pending_note", "created_by"] {

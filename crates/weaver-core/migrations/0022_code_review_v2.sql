@@ -1,12 +1,17 @@
 -- Code review v2: conversational review envelopes with immutable rounds,
 -- unified threads (comments, document comments, and delivered overall notes),
--- and threaded replies. Clean break: the legacy single-shot review tables are
--- dropped wholesale (the user OK'd this). The artifact id sequence survives,
--- because artifact ids remain immutable review subject identities.
+-- and threaded replies. The legacy single-shot review tables from migration 16
+-- are renamed to unused `*_legacy_v1` backup tables rather than dropped so
+-- existing data stays recoverable. The artifact id sequence survives, because
+-- artifact ids remain immutable review subject identities.
 
-DROP TABLE IF EXISTS review_delivery_outbox;
-DROP TABLE IF EXISTS review_comments;
-DROP TABLE IF EXISTS reviews;
+DROP INDEX IF EXISTS idx_reviews_one_draft;
+DROP INDEX IF EXISTS idx_reviews_subject;
+DROP INDEX IF EXISTS idx_review_comments_review;
+
+ALTER TABLE review_delivery_outbox RENAME TO review_delivery_outbox_legacy_v1;
+ALTER TABLE review_comments RENAME TO review_comments_legacy_v1;
+ALTER TABLE reviews RENAME TO reviews_legacy_v1;
 
 CREATE TABLE reviews (
     id            INTEGER PRIMARY KEY,
