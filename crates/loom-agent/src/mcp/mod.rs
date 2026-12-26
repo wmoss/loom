@@ -12,7 +12,11 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use sqlx::FromRow;
-use std::{collections::HashSet, future::Future, pin::Pin};
+use std::{
+    collections::{HashMap, HashSet},
+    future::Future,
+    pin::Pin,
+};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use weaver_api::{
     CustomMcpSnapshot, CustomMcpView, McpCapabilitySetView, McpDomainView, McpRegistryView,
@@ -580,16 +584,24 @@ fn canonical_json(value: &Value) -> Value {
 pub fn expand_tool_sets(rules: &[String]) -> Result<Vec<String>> {
     let mut expanded = Vec::new();
     for rule in rules {
-        let tool_rules = adapters().find_map(|adapter| (adapter.expand_tool_set)(rule));
-        if let Some(tool_rules) = tool_rules {
-            for tool_rule in tool_rules {
-                push_unique(&mut expanded, tool_rule);
+        // A set name claimed by several domains expands to the union of every
+        // claim; the first adapter's would silently drop the rest.
+        let mut expanded_set = false;
+        for adapter in adapters() {
+            if let Some(tool_rules) = (adapter.expand_tool_set)(rule) {
+                expanded_set = true;
+                for tool_rule in tool_rules {
+                    push_unique(&mut expanded, tool_rule);
+                }
             }
-        } else if rule.starts_with("mcp/") || rule.starts_with("loom/") {
-            continue;
-        } else {
-            push_unique(&mut expanded, rule.clone());
         }
+        if expanded_set {
+            continue;
+        }
+        if rule.starts_with("mcp/") || rule.starts_with("loom/") {
+            continue;
+        }
+        push_unique(&mut expanded, rule.clone());
     }
     Ok(expanded)
 }
@@ -697,18 +709,48 @@ pub(crate) fn is_builtin_server_name(name: &str) -> bool {
     name == BUILTIN_SERVER_NAME
 }
 
-/// Every tool id the builtin Loom MCP server can expose, across adapters.
-/// Some client permission shapes name a bare tool id without the server
-/// (agy 1.5.27 titles gated calls `MCP Tool <id>`), so catalog membership is
-/// the Loom discriminator for those.
-pub(crate) fn builtin_tool_ids() -> Vec<String> {
-    builtin_tools()
-        .as_array()
-        .expect("builtin MCP tools must be an array")
+/// Every tool id the builtin server can expose, built once — one leg of the
+/// discriminator for wire shapes that quote a bare tool id.
+pub(crate) fn builtin_tool_ids() -> &'static std::collections::HashSet<String> {
+    static IDS: std::sync::OnceLock<std::collections::HashSet<String>> = std::sync::OnceLock::new();
+    IDS.get_or_init(|| {
+        builtin_tools()
+            .as_array()
+            .expect("builtin MCP tools must be an array")
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .map(str::to_string)
+            .collect()
+    })
+}
+
+/// The builtin tool ids a session's stamped `mcp__loom__<id>` rules grant.
+pub(crate) fn granted_builtin_tool_ids(rules_json: &str) -> std::collections::HashSet<String> {
+    let prefix = format!("mcp__{BUILTIN_SERVER_NAME}__");
+    serde_json::from_str::<Vec<String>>(rules_json)
+        .unwrap_or_default()
         .iter()
-        .filter_map(|tool| tool["name"].as_str())
+        .filter_map(|rule| rule.strip_prefix(&prefix))
         .map(str::to_string)
         .collect()
+}
+
+/// The operation each builtin tool fronts, keyed by tool id — the bridge that
+/// derives CLI approvals from the session's own MCP grants.
+pub(crate) fn builtin_tool_operations() -> &'static HashMap<String, &'static str> {
+    static OPS: std::sync::OnceLock<HashMap<String, &'static str>> = std::sync::OnceLock::new();
+    OPS.get_or_init(|| {
+        adapters()
+            .flat_map(|adapter| {
+                (adapter.exports)().iter().map(move |export| {
+                    (
+                        builtin_tool_name(adapter.name, export.tool),
+                        export.operation.id,
+                    )
+                })
+            })
+            .collect()
+    })
 }
 
 fn call_builtin_boxed(name: &str, arguments: Value) -> ToolFuture {
@@ -1110,14 +1152,75 @@ fn push_unique(values: &mut Vec<String>, value: String) {
 
 #[cfg(test)]
 mod tests {
-    use super::{builtin_tool_ids, builtin_tools, expand_tool_sets, server_configs};
+    use super::{
+        builtin_tool_ids, builtin_tool_operations, builtin_tools, expand_tool_sets,
+        granted_builtin_tool_ids, server_configs,
+    };
 
     #[test]
     fn builtin_tool_ids_are_adapter_qualified() {
         let ids = builtin_tool_ids();
-        assert!(ids.contains(&"channel_list".to_string()));
-        assert!(ids.contains(&"artifact_resolve".to_string()));
-        assert!(!ids.iter().any(|id| id == "list"));
+        assert!(ids.contains("channel_list"));
+        assert!(ids.contains("artifact_resolve"));
+        assert!(!ids.contains("list"));
+    }
+
+    #[test]
+    fn granted_builtin_tool_ids_read_the_stamped_rules() {
+        let granted = granted_builtin_tool_ids(
+            r#"["Read(./**)","mcp__loom__channel_list","mcp__loom__github_issue_edit","mcp__github__x"]"#,
+        );
+        assert!(granted.contains("channel_list"));
+        assert!(granted.contains("github_issue_edit"));
+        assert!(!granted.contains("artifact_resolve"));
+        assert!(!granted.contains("x"));
+        assert!(granted_builtin_tool_ids("not json").is_empty());
+        assert!(granted_builtin_tool_ids(r#"["Read(./**)"]"#).is_empty());
+    }
+
+    #[test]
+    fn session_and_context_reads_expand_through_their_own_sets() {
+        // The context adapter deliberately carries its own set name so a
+        // profile can select it alone; both sets expand in full even though
+        // their tools share the same underlying grant.
+        let expanded = expand_tool_sets(&[
+            "loom/sessions/read@v1".to_string(),
+            "loom/context/read@v1".to_string(),
+        ])
+        .unwrap();
+        assert!(expanded.contains(&"mcp__loom__context_get".to_string()));
+        assert!(expanded.contains(&"mcp__loom__session_get".to_string()));
+        assert!(expanded.contains(&"mcp__loom__session_search".to_string()));
+        assert_eq!(expanded.len(), 6);
+    }
+
+    #[test]
+    fn builtin_tool_operations_front_no_posture_operations() {
+        let ops = builtin_tool_operations();
+        assert_eq!(
+            ops.get("channel_send").copied(),
+            Some("channels.messages.create")
+        );
+        assert_eq!(
+            ops.get("session_status_set").copied(),
+            Some("sessions.status.set")
+        );
+        // No tool fronts a posture, spawn, audit, or credential operation,
+        // so no grant set can approve their CLI cards.
+        for posture in [
+            "sessions.launch",
+            "sessions.mode",
+            "sessions.handoff",
+            "sessions.events.create",
+            "sessions.file",
+            "sessions.send",
+            "permissions.github.token",
+        ] {
+            assert!(
+                !ops.values().any(|op| *op == posture),
+                "{posture} must have no MCP tool"
+            );
+        }
     }
 
     #[test]
