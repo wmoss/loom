@@ -1776,8 +1776,9 @@ pub struct ThreadDto {
 }
 
 // ---------------------------------------------------------------------------
-// Reviews — creator-private draft feedback over versioned artifacts. The
-// generic subject/anchor types are shared with the future changes viewer.
+// Reviews — one envelope per (reviewer, session, subject), carrying pending
+// words and a history of immutable delivered rounds. The generic subject and
+// anchor types are shared with the changes viewer.
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -1799,26 +1800,23 @@ impl std::str::FromStr for ReviewSubjectKindDto {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ReviewAnchorKindDto {
-    Text,
-    Change,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ReviewSubjectDto {
     pub kind: ReviewSubjectKindDto,
-    /// Stable internal artifact envelope id.
+    /// Stable internal subject identity: the artifact envelope id, or the
+    /// branch id for a change-set review — scope-agnostic by design, so all
+    /// scopes share one envelope per reviewer.
     pub id: String,
-    /// Stable public subject key: the artifact name accepted by list/create.
+    /// Stable public subject key: the artifact name accepted by list/create,
+    /// or `"changes"` for a change-set review.
     pub key: String,
     pub label: String,
-    pub version: String,
+    /// The subject's current version, so a client can tell fresh words from
+    /// the snapshot an anchor names without a second call.
     pub current_version: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ArtifactTextAnchorDto {
     pub quote: String,
@@ -1844,6 +1842,9 @@ pub struct ChangeAnchorDto {
     pub side: ChangeSideDto,
     pub start_line: u32,
     pub end_line: u32,
+    /// The hunk header the anchor was validated against, when one was
+    /// rendered; empty for anchors derived from plain file reads.
+    #[serde(default)]
     pub hunk_header: String,
     #[serde(default)]
     pub context_before: Vec<String>,
@@ -1852,6 +1853,8 @@ pub struct ChangeAnchorDto {
     pub context_after: Vec<String>,
 }
 
+/// A comment's stored anchor: quoted text for document comments, a verified
+/// line range for change comments. Overall notes carry no anchor.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum ReviewAnchorDto {
@@ -1865,41 +1868,116 @@ impl From<ArtifactTextAnchorDto> for ReviewAnchorDto {
     }
 }
 
+/// The client's half of a comment anchor: a change scope plus line selection
+/// the server must re-derive before storing, or a quoted document span.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case", tag = "kind", deny_unknown_fields)]
+pub enum CommentAnchorInputDto {
+    /// Positions and text are never trusted: the server re-reads the exact
+    /// snapshot the scope names and verifies the selection's hash.
+    Change(ChangeAnchorInputDto),
+    /// A quoted text span against the artifact revision named by
+    /// `subject_version`.
+    Document(ArtifactTextAnchorDto),
+}
+
+/// A delivered review round: one frozen, immutable batch of words.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct ReviewCommentDto {
+pub struct ReviewRoundDto {
     pub id: i64,
+    pub round_number: i64,
+    pub delivery_key: String,
     pub subject_version: String,
-    pub anchor_kind: ReviewAnchorKindDto,
-    pub anchor: ReviewAnchorDto,
+    /// The exact conversation message this round delivers.
+    pub message: String,
+    pub delivery_state: String,
+    pub delivery_error: Option<String>,
+    pub created_at: String,
+    pub delivered_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewThreadKindDto {
+    Change,
+    Document,
+    Overall,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewAuthorRoleDto {
+    Reviewer,
+    Session,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ReviewReplyDto {
+    pub id: i64,
+    pub thread_id: i64,
+    /// `None` while a reviewer reply is still pending; `Some(round)` once
+    /// frozen. Session replies are visible from creation and carry no round.
+    pub round_id: Option<i64>,
+    pub round_number: Option<i64>,
+    pub author_role: ReviewAuthorRoleDto,
+    pub author: String,
     pub body: String,
-    pub status: String,
     pub created_at: String,
     pub updated_at: String,
 }
 
+/// One threaded word on a review: an anchored comment (pending or delivered)
+/// or a delivered overall note. `round_id: None` marks the reviewer's own
+/// pending draft; every delivered thread is immutable history.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ReviewThreadDto {
+    pub id: i64,
+    pub round_id: Option<i64>,
+    pub round_number: Option<i64>,
+    pub kind: ReviewThreadKindDto,
+    /// The scope lens the comment was drafted under (`all`, `commit:<sha>`,
+    /// `unstaged`), so a card can name the snapshot it was made against.
+    pub scope: String,
+    pub snapshot_label: String,
+    pub subject_version: String,
+    /// `None` for overall notes.
+    pub anchor: Option<ReviewAnchorDto>,
+    pub body: String,
+    /// Authoritative server-computed content staleness: the anchored lines
+    /// still render but no longer hold the text the comment was written
+    /// against. Never blocks submission.
+    pub is_stale: bool,
+    pub resolved: bool,
+    pub resolved_by: Option<String>,
+    pub resolved_at: Option<String>,
+    pub replies: Vec<ReviewReplyDto>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// One review envelope: pending words plus delivered history.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ReviewDto {
     pub id: i64,
     pub session_id: String,
     pub subject: ReviewSubjectDto,
-    pub status: String,
-    pub summary: String,
-    /// Monotonic optimistic revision for the editable draft envelope.
-    pub draft_revision: i64,
-    /// Server-authoritative exact conversation payload preview.
-    pub message: String,
     pub created_by: String,
-    pub outdated: bool,
-    pub acknowledged_outdated: bool,
-    pub delivery_state: String,
-    pub delivery_error: Option<String>,
-    pub delivery_key: String,
+    /// Optimistic-concurrency revision for the creator's pending words.
+    pub revision: i64,
+    /// The creator's pending overall note; empty for anyone else.
+    pub pending_note: String,
+    /// The creator's pending words: the note (when set), pending comments,
+    /// and not-yet-delivered reviewer replies.
+    pub pending_count: u32,
+    /// The exact server-rendered message the next submit would deliver;
+    /// empty for anyone but the creator, and when nothing is pending.
+    pub pending_message: String,
+    /// Delivered rounds, oldest first.
+    pub rounds: Vec<ReviewRoundDto>,
+    /// Comments and delivered overall notes with their replies, oldest first.
+    pub threads: Vec<ReviewThreadDto>,
     pub created_at: String,
     pub updated_at: String,
-    pub submitted_at: Option<String>,
-    pub comments: Vec<ReviewCommentDto>,
-    #[serde(default)]
-    pub legacy: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -1951,6 +2029,19 @@ pub struct ChangeLineDto {
     pub old_line: Option<u32>,
     pub new_line: Option<u32>,
     pub text: String,
+    /// Internal render marker: true when `text` was truncated by the line
+    /// bound, so token spans must be suppressed (their offsets would lie).
+    /// Never serialized and never part of the API surface.
+    #[serde(skip)]
+    pub text_truncated: bool,
+    /// Semantic syntax highlight spans over `text`, in UTF-16 code-unit
+    /// offsets; `None` renders the line plain (never wrongly highlighted).
+    #[serde(default)]
+    pub tokens: Option<Vec<HighlightSpanDto>>,
+    /// Intra-line word-diff emphasis spans over `text`, in UTF-16 code-unit
+    /// offsets: the exact words that changed on a paired deletion/addition.
+    #[serde(default)]
+    pub changed_spans: Vec<InlineChangeSpanDto>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
@@ -1971,6 +2062,19 @@ pub struct ChangeFileDto {
     pub content: ChangeContentDto,
     pub hunks: Vec<ChangeHunkDto>,
     pub truncated: bool,
+    /// Total lines in the old version, so the UI knows exact expand bounds.
+    #[serde(default)]
+    pub old_line_count: u32,
+    /// Total lines in the new version, so the UI knows exact expand bounds.
+    #[serde(default)]
+    pub new_line_count: u32,
+    /// Highlight language name (e.g. `Rust`, `TypeScript`) when detected.
+    #[serde(default)]
+    pub language: Option<String>,
+    /// True for lockfiles, minified, and other generated files, so large
+    /// generated files start collapsed in the file rail.
+    #[serde(default)]
+    pub generated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -2028,6 +2132,163 @@ pub struct ChangeSetDto {
     pub files: Vec<ChangeFileDto>,
     pub truncated: bool,
     pub limits: ChangeLimitsDto,
+    /// The scope this change set was rendered from: the branch's whole state
+    /// (`all`, default), one commit's own changes (`commit`), or the
+    /// working tree's unstaged edits (`unstaged`).
+    #[serde(default)]
+    pub scope: ChangeScopeDto,
+    /// Identity of the snapshot the words were rendered against — content
+    /// hashed, never revision keyed, so a no-op refresh is detectable.
+    #[serde(default)]
+    pub snapshot_id: Option<String>,
+}
+
+/// Which slice of a session's git work a change view names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub enum ChangeScopeDto {
+    /// The branch's whole state versus its merge-base, plus untracked files.
+    #[default]
+    All,
+    /// One commit's own changes alone, diffed against its first parent.
+    Commit { sha: String },
+    /// The working tree's edits that are not yet staged, plus untracked.
+    Unstaged,
+}
+
+/// A semantic highlight class; the frontend maps each to a `hl-*` CSS token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HighlightClassDto {
+    Keyword,
+    String,
+    Comment,
+    Number,
+    Type,
+    Function,
+    Variable,
+    Constant,
+    Tag,
+    Attribute,
+    Operator,
+    Punctuation,
+    Meta,
+}
+
+/// One semantic token span over a diff or content line.
+///
+/// `start` and `end` are **UTF-16 code-unit offsets**, so the browser slices
+/// `text` directly (`text.slice(span.start, span.end)`) with zero UTF-8
+/// mismatch bugs on Unicode or emoji.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct HighlightSpanDto {
+    pub start: u32,
+    pub end: u32,
+    pub cls: HighlightClassDto,
+}
+
+/// One intra-line word-diff emphasis span: the exact words that changed on a
+/// paired deletion/addition line. UTF-16 code-unit offsets, like
+/// [`HighlightSpanDto`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct InlineChangeSpanDto {
+    pub start: u32,
+    pub end: u32,
+}
+
+/// How one on-demand content request reads a file: an expanded line range
+/// on one side, or the full diff hunks of a single previously truncated
+/// file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case", tag = "mode")]
+pub enum ChangeContentModeDto {
+    /// Serve the lines `[start_line, end_line]` of the file's side, bounded
+    /// per call, with exact full-file highlight tokens.
+    Lines { start_line: u32, end_line: u32 },
+    /// Serve the complete diff hunks of this one file under a relaxed
+    /// per-file budget.
+    Hunks,
+}
+
+/// One rendered line of on-demand file content with exact full-file
+/// highlight tokens.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ContentLineDto {
+    /// 1-based line number on the requested side.
+    pub line_number: u32,
+    pub text: String,
+    /// `None` renders the line plain.
+    #[serde(default)]
+    pub tokens: Option<Vec<HighlightSpanDto>>,
+}
+
+/// On-demand file content: an expanded line range of one file's side, or the
+/// full diff hunks of a previously truncated file.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ChangeFileContentDto {
+    pub path: ChangePathDto,
+    pub scope: ChangeScopeDto,
+    pub side: ChangeSideDto,
+    /// Expanded context lines; empty when `hunks` is present.
+    #[serde(default)]
+    pub lines: Vec<ContentLineDto>,
+    /// Total lines in the file on the requested side (exact expand bounds).
+    #[serde(default)]
+    pub total_line_count: u32,
+    #[serde(default)]
+    pub language: Option<String>,
+    pub content: ChangeContentDto,
+    /// Full diff hunks for this one file, present only in full-diff mode.
+    #[serde(default)]
+    pub hunks: Option<Vec<ChangeHunkDto>>,
+    /// True when the requested range or the file's diff was bounded.
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// One commit on the session's branch, as the commits list shows it.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct CommitItemDto {
+    pub sha: String,
+    pub short_sha: String,
+    pub subject: String,
+    /// Full commit message body (minus the subject), unfolded on request.
+    #[serde(default)]
+    pub body: String,
+    pub author_name: String,
+    pub author_email: String,
+    /// ISO-8601 author date.
+    pub authored_at: String,
+}
+
+/// The session's branch commits over its merge-base.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct CommitsView {
+    pub base: ChangeBaseDto,
+    #[serde(default)]
+    pub commits: Vec<CommitItemDto>,
+    /// Exact count of commits over the merge-base, whether or not they all
+    /// were returned.
+    pub total_count: u32,
+    /// True when `commits` was bounded below `total_count`.
+    pub truncated: bool,
+}
+
+/// Client input for a change comment anchor. Positions and text from the
+/// client are never trusted: the server re-reads the exact snapshot the
+/// scope names and verifies the selection's hash before storing anything.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ChangeAnchorInputDto {
+    pub scope: ChangeScopeDto,
+    /// URL-safe base64 of the exact repo-relative Git path bytes.
+    pub path_bytes: String,
+    pub side: ChangeSideDto,
+    pub start_line: u32,
+    pub end_line: u32,
+    /// Hex SHA-256 of the `\n`-joined selected lines as observed by the
+    /// reviewer.
+    pub expected_text_hash: String,
 }
 
 /// One watch, as the API exposes it. The JSON-bearing columns (`trigger`,
@@ -3135,6 +3396,31 @@ pub struct QueuedInputView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn change_line_render_marker_never_leaks_into_the_api() {
+        let line = ChangeLineDto {
+            kind: ChangeLineKindDto::Context,
+            old_line: Some(1),
+            new_line: Some(1),
+            text: "same".to_string(),
+            text_truncated: true,
+            tokens: None,
+            changed_spans: Vec::new(),
+        };
+        let json = serde_json::to_value(&line).unwrap();
+        assert!(
+            json.get("text_truncated").is_none(),
+            "the internal render marker must not be serialized"
+        );
+        let schema = serde_json::to_value(schemars::schema_for!(ChangeLineDto)).unwrap();
+        let properties = schema["properties"].as_object().unwrap();
+        assert!(
+            !properties.contains_key("text_truncated"),
+            "the internal render marker must not appear in the API schema"
+        );
+        assert!(properties.contains_key("tokens"));
+    }
 
     #[test]
     fn session_mcp_policy_accepts_legacy_adapter_field() {

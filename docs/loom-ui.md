@@ -21,9 +21,9 @@ The desktop rail has stable destinations for **Sessions**, **Channels**,
 bottom destinations plus **More**, which holds Shell and preferences. An open
 session makes that bottom edge contextual instead: **Sessions**, **Chat**, and
 **Artifacts** are the three durable destinations, followed by **More**. Agent or
-Shells, Changes, Details, and Scratch live in the bounded More sheet. The
-positions stay stable while the session is open, and every switch preserves its
-warm pane.
+Shells, Code Review, Commits, Details, and Scratch live in the bounded More
+sheet. The positions stay stable while the session is open, and every switch
+preserves its warm pane.
 
 Sessions is organized as shared **Spaces → Groups → Sessions**. **Later** is a
 top-level space ahead of the provenance spaces, keeping deferred work out of
@@ -79,19 +79,20 @@ task, overrides, or attachments. A successful launch opens the new session.
 
 ## Session detail
 
-On desktop, an ACP session leads with **Conversation**, followed by **Shells**
-and **Review**. A terminal-backed session leads with **Agent**, followed by
-**Conversation** and **Review**. There is no Overview tab. Phones open a plain
-session on Chat and replace the top tab strip with the contextual bottom bar.
-Artifacts stays one tap away; Agent, Changes, and ACP Shells remain available
-from More without occupying primary navigation.
+On desktop, an ACP session leads with **Conversation**, followed by **Shells**,
+**Commits**, **Code Review**, and **Artifacts**. A terminal-backed session leads
+with **Agent**, followed by **Conversation**, **Commits**, **Code Review**, and
+**Artifacts**. There is no Overview tab. Phones open a plain session on Chat and
+replace the top tab strip with the contextual bottom bar. Artifacts stays one
+tap away; Agent, Code Review, Commits, and ACP Shells remain available from More
+without occupying primary navigation.
 
 A session whose profile names a doc artifact (`doc_artifact`) gets a leading
 **Doc** tab on desktop once its agent writes that artifact. The page opens on
 Doc when the doc exists as it loads, unless the person already chose a tab; a
 doc written during a visit only adds the tab. The tab shows only that artifact,
 with its revisions, source editing, and comments; the artifact stays in
-**Review → Artifacts** too. See [the session doc](artifacts.md#the-session-doc).
+**Artifacts** too. See [the session doc](artifacts.md#the-session-doc).
 
 Conversation is the durable operator/agent exchange. Mid-turn composer feedback
 stops the current turn and starts as the next turn, so it cannot sit behind work
@@ -174,15 +175,44 @@ handoff stage until the incoming provider is ready. The same transition appears
 in the session header and fleet, so leaving the open Details popover does not
 hide a transfer that is still running.
 
-Review contains **Changes** and **Artifacts**. Both use the same staged review
-workflow:
+**Commits** lists the session's branch commits over its merge-base — subject,
+short sha, author, and age, with the full message unfolding on request and a
+notice when the listing is bounded. Each commit offers **Review this commit**,
+which opens the Code Review tab scoped to that commit's own changes.
 
-1. Start or recover a private, server-backed draft for the exact subject
-   version.
-2. Add anchored comments and an optional overall note. Failed saves leave input
-   available for retry, and stale mutations reload the authoritative draft.
-3. Submit once to freeze the payload and deliver one coherent review into the
-   agent conversation.
+**Code Review** is the change-set review workspace. A header scope picker
+chooses the lens — all changes (the default), unstaged edits, or one specific
+commit — with a banner and one-click return whenever a non-default lens is
+active, and a Split / Unified toggle remembered as an operator preference. The
+delivered overall notes read at the top as a round-by-round history; a file rail
+on the left carries each file's counts, generated marker, and pending-comment
+badge while scroll-spy highlights the file under the viewport; and the diff
+canvas on the right lazy-mounts per file so even enormous diffs open fast.
+Every rendered line is syntax-highlighted with intra-line word-diff emphasis,
+and hidden context expands on demand above, below, or across any gap —
+including loading a truncated file's full diff in one click.
+
+Anchored feedback works the same in both layouts: a per-line `+` control or a
+drag across a line range on either side opens a *new* composer each time —
+several can sit open at once, each holding its own text — and saving turns the
+text into a pending comment under its lines. Thread cards render under their
+anchored lines; folded threads collapse into one count marker; the floating
+wayfinding pill steps through every unresolved thread, and the submission tray
+at the bottom manifests every pending word on the subject from every scope,
+carries the single overall-note composer, previews the exact message a submit
+would deliver, warns when open composers hold unsaved text a submit would leave
+out, and offers discard behind a confirmation that names what is lost.
+
+Comments belong to their content, not their lens: one review envelope per
+reviewer and subject, so words drafted against one commit join the same draft
+the all-changes view shows, and one submit — from any scope — sends the whole
+pending set as the next round. A comment whose lines drifted is marked stale
+and can be re-anchored by picking a fresh range; a comment whose lines left the
+view persists in a strip under its file or the bottom off-diff section, never
+disappearing. The surface stays live over the session's event stream: a
+review, reply, resolution, or new commit appears without a manual refresh, a
+reconnect or tab return re-snapshots, and a refresh that changed nothing is
+invisible — scroll, open threads, and typed composer text all survive.
 
 On an artifact with no review in progress, **Comment** sends a single comment
 to the agent at once, as a review of its own (`reviews.send`, which creates,
@@ -262,9 +292,10 @@ Inside a session, `b` or `Escape` returns to the preserved Sessions mailbox.
 Editable controls, dialogs, menus, and the live terminal own their keystrokes,
 so typing `b` or sending terminal Escape never triggers navigation. The bottom
 line advertises `b back to sessions` and `?` remains the complete contextual
-help. Number keys `1`/`2`/`3` jump directly to the visible work surfaces
-(`Agent`/`Conversation`/`Review` for terminal sessions and
-`Conversation`/`Shells`/`Review` for ACP); `[` and `]` move between them.
+help. Number keys `1`…`N` jump directly to the visible work surfaces in tab
+order (for a terminal session: Agent, Conversation, Commits, Code Review,
+Artifacts — with a leading Doc tab when one exists; an ACP session leads with
+Conversation and Shells instead of Agent); `[` and `]` move between them.
 
 The application owns one prioritized command registry rather than view-local
 window listeners. Kept-alive routes register commands only while active, and

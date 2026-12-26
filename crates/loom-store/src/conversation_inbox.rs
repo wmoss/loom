@@ -921,12 +921,10 @@ mod tests {
         sqlx::query(
             "INSERT INTO reviews
                 (id, repo_root, branch_id, session_id, subject_kind, subject_id,
-                 subject_key, subject_label, subject_version, status, created_by,
-                 delivery_state, delivery_key)
+                 subject_key, subject_label, created_by)
              VALUES
                 (1, '/repo', ?, 'acp-review', 'artifact', '1',
-                 'design', 'design', '1', 'submitted', 'alice',
-                 'delivered', 'review:stable')",
+                 'design', 'design', 'alice')",
         )
         .bind(&branch.id)
         .execute(&db)

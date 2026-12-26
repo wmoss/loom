@@ -78,17 +78,82 @@ pub mod wake {
 }
 
 pub mod changes {
+    pub(super) use super::prelude;
     use super::prelude::*;
 
-    /// The session's uncommitted worktree changes against its base branch.
+    pub mod content {
+        use super::prelude::*;
+
+        /// On-demand lines of one changed file: expanded context with exact
+        /// full-file highlight tokens, or the complete diff of a single
+        /// previously truncated file.
+        ///
+        /// Positions and line numbers are read server-side from the exact
+        /// snapshot the scope names; nothing is taken on the caller's word
+        /// beyond which file, side, and range to read.
+        #[operation(id = "sessions.changes.content", actor = SessionSelf, scope = Session,
+                    risk = Read, grants = ["loom/sessions/read@v1"],
+                    default = custom)]
+        pub struct Input {
+            #[operand(context)]
+            pub session: String,
+            #[operand(json, default = ChangeScopeDto::All)]
+            pub scope: ChangeScopeDto,
+            /// URL-safe base64 of the exact repo-relative Git path bytes.
+            pub path_bytes: String,
+            pub side: ChangeSideDto,
+            #[operand(json)]
+            pub mode: ChangeContentModeDto,
+        }
+
+        impl Default for Input {
+            fn default() -> Self {
+                Self {
+                    session: String::new(),
+                    scope: ChangeScopeDto::All,
+                    path_bytes: String::new(),
+                    side: ChangeSideDto::New,
+                    mode: ChangeContentModeDto::Lines {
+                        start_line: 1,
+                        end_line: 1,
+                    },
+                }
+            }
+        }
+
+        pub type Output = ChangeFileContentDto;
+    }
+
+    /// One scope of the session's git work against its base branch: the
+    /// branch's whole state (`all`, default), one commit's own changes
+    /// (`commit`), or the working tree's unstaged edits (`unstaged`).
     #[operation(id = "sessions.changes", actor = SessionSelf, scope = Session, risk = Read,
                 grants = ["loom/sessions/read@v1"], cli = "sessions changes")]
     pub struct Input {
         #[operand(context)]
         pub session: String,
+        #[operand(json, default = ChangeScopeDto::All)]
+        pub scope: ChangeScopeDto,
     }
 
     pub type Output = ChangeSetDto;
+}
+
+pub mod commits {
+    use super::prelude::*;
+
+    /// The session's branch commits over its merge-base: newest first,
+    /// bounded by `limit`, with the exact `total_count` beside it.
+    #[operation(id = "sessions.commits", actor = SessionSelf, scope = Session, risk = Read,
+                grants = ["loom/sessions/read@v1"])]
+    pub struct Input {
+        #[operand(context)]
+        pub session: String,
+        /// At most this many commits (0 = the default of 100, capped at 500).
+        pub limit: Option<u32>,
+    }
+
+    pub type Output = CommitsView;
 }
 
 pub mod chat {
@@ -1646,6 +1711,8 @@ static OPERATIONS: &[&OperationSpec] = &[
     handoff::SPEC,
     handoff::resolve::SPEC,
     changes::SPEC,
+    changes::content::SPEC,
+    commits::SPEC,
     chat::SPEC,
     conversation::SPEC,
     conversation::block::SPEC,

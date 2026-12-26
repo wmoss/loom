@@ -354,7 +354,6 @@ import type {
   ArtifactMeta,
   ArtifactView,
   Review,
-  ReviewComment,
   ChangeSet,
   IdeInfo,
   AgentMetadata,
@@ -648,25 +647,45 @@ export const resolveThread = (id: string, name: string, tid: number) =>
     branch: id,
   });
 
-// --- Staged reviews --------------------------------------------------------
+// --- Code review surface ----------------------------------------------------
+// One envelope per (reviewer, session, subject). The change-set subject is
+// scope-agnostic: `sessions.changes` names the lens, `reviews.*` the words.
 
-// `reviews.list` is one operation for both reads below, discriminated by the
-// `subject_kind`/`subject_key` pair exactly as the legacy query string was.
-export const listArtifactReviews = (id: string, name: string) =>
+/** One scope of the session's git work; `all` when omitted. */
+export const getChanges = (
+  id: string,
+  scope: import('./api/generated').ChangeScopeDto = { kind: 'all' },
+) => invokeOperation('sessions.changes', { session: id, scope });
+
+/** On-demand file content: an expanded line range of one side, or a
+ *  truncated file's complete diff hunks. */
+export const getChangeFileContent = (
+  id: string,
+  body: Omit<OperationInput<'sessions.changes.content'>, 'session'>,
+) => invokeOperation('sessions.changes.content', { session: id, ...body });
+
+/** The session's branch commits over its merge-base. */
+export const getSessionCommits = (id: string, limit?: number) =>
+  invokeOperation('sessions.commits', { session: id, limit: limit ?? null });
+
+/** Every review on one subject — the caller's own envelope plus peers'. */
+export const listReviews = (
+  id: string,
+  subjectKind: OperationInput<'reviews.list'>['subject_kind'],
+  subjectKey: string,
+) =>
   invokeOperation('reviews.list', {
-    subject_kind: 'artifact',
-    subject_key: name,
+    subject_kind: subjectKind,
+    subject_key: subjectKey,
     session: id,
   });
 
-export const getChanges = (id: string) => invokeOperation('sessions.changes', { session: id });
+export const listChangesReviews = (id: string) => listReviews(id, 'changes', 'changes');
 
-export const listChangesReviews = (id: string) =>
-  invokeOperation('reviews.list', {
-    subject_kind: 'changes',
-    subject_key: 'changes',
-    session: id,
-  });
+export const listArtifactReviews = (id: string, name: string) => listReviews(id, 'artifact', name);
+
+/** One review by id. Hides pending words when the caller is not the creator. */
+export const getReview = (reviewId: number) => invokeOperation('reviews.get', { id: reviewId });
 
 // `reviews.create` takes the reviewed session as an ordinary operand (not a
 // context field): the caller here is always a human operator, who has no
@@ -674,11 +693,27 @@ export const listChangesReviews = (id: string) =>
 export const createReview = (id: string, body: Omit<OperationInput<'reviews.create'>, 'session'>) =>
   invokeOperation('reviews.create', { session: id, ...body });
 
-export const addReviewComment = (
+/** Set (or clear) the review's pending overall note. */
+export const updateReviewNote = (reviewId: number, expectedRevision: number, note: string) =>
+  invokeOperation('reviews.update_note', {
+    id: reviewId,
+    expected_revision: expectedRevision,
+    note,
+  });
+
+/** Add one pending anchored comment (the envelope is created on demand by
+ *  the caller when none exists yet). */
+export const createReviewComment = (
   reviewId: number,
   body: Omit<OperationInput<'reviews.comments.create'>, 'id'>,
 ) => invokeOperation('reviews.comments.create', { id: reviewId, ...body });
 
+/** Legacy spelling kept for the pre-v2 surfaces; Phase 5 retires it. */
+export const addReviewComment = createReviewComment;
+
+/** Edit a pending comment's body and/or re-anchor it. A body-only edit also
+ *  re-accepts the anchor where it sits, clearing staleness when the range
+ *  still renders. */
 export const updateReviewComment = (
   reviewId: number,
   commentId: number,
@@ -689,11 +724,6 @@ export const updateReviewComment = (
     comment_id: commentId,
     ...body,
   });
-
-export const updateReview = (
-  reviewId: number,
-  body: Omit<OperationInput<'reviews.update'>, 'id'>,
-) => invokeOperation('reviews.update', { id: reviewId, ...body });
 
 export const deleteReviewComment = (
   reviewId: number,
@@ -706,42 +736,72 @@ export const deleteReviewComment = (
     expected_revision: expectedRevision,
   });
 
-/** `reviews.discard` answers `200` with `{ discarded: true }` where the legacy
- *  `DELETE` answered `204` with an empty body. No caller reads the value. */
+/** Mark a delivered thread resolved or reopen it — any signed-in human
+ *  operator, not just the review's creator. */
+export const resolveReviewThread = (reviewId: number, threadId: number, resolved: boolean) =>
+  invokeOperation('reviews.comments.resolve', {
+    id: reviewId,
+    comment_id: threadId,
+    resolved,
+  });
+
+/** Legacy spelling kept for the pre-v2 surfaces; Phase 6 retires it. */
+export const setReviewCommentResolution = resolveReviewThread;
+
+/** Answer a delivered thread: the creator queues a pending reply, the
+ *  reviewed session appends an immediately-visible one. */
+export const replyReviewThread = (
+  reviewId: number,
+  threadId: number,
+  body: Omit<OperationInput<'reviews.comments.reply'>, 'id' | 'comment_id'>,
+) => invokeOperation('reviews.comments.reply', { id: reviewId, comment_id: threadId, ...body });
+
+/** Legacy spelling; no callers remain outside api.ts after Phase 4. */
+export const replyReviewComment = replyReviewThread;
+
+export const updateReviewReply = (
+  reviewId: number,
+  replyId: number,
+  expectedRevision: number,
+  body: string,
+) =>
+  invokeOperation('reviews.replies.update', {
+    id: reviewId,
+    reply_id: replyId,
+    expected_revision: expectedRevision,
+    body,
+  });
+
+export const deleteReviewReply = (reviewId: number, replyId: number, expectedRevision: number) =>
+  invokeOperation('reviews.replies.delete', {
+    id: reviewId,
+    reply_id: replyId,
+    expected_revision: expectedRevision,
+  });
+
+/** `reviews.discard` answers `200` with `{ discarded: true }`; the envelope
+ *  row itself is deleted only when it never carried a submitted round. */
 export const discardReview = (reviewId: number, expectedRevision: number) =>
   invokeOperation('reviews.discard', { id: reviewId, expected_revision: expectedRevision });
 
-/** Send one anchored comment on an artifact to the agent at once, as a review
- *  of its own. Refused (409) while the caller has a review of it in progress. */
-export const sendReviewComment = (
+/** Send one anchored comment on a document to the agent at once, as a review
+ *  of its own. Refused (409) while the caller has pending words on it. */
+export const sendArtifactComment = (
   id: string,
   body: Omit<OperationInput<'reviews.send'>, 'session'>,
 ) => invokeOperation('reviews.send', { session: id, ...body });
 
-export const submitReview = (
-  reviewId: number,
-  body: { expected_revision: number; acknowledge_outdated: boolean },
-) => invokeOperation('reviews.submit', { id: reviewId, ...body });
+/** Legacy spelling kept for the pre-v2 surfaces; Phase 6 retires it. */
+export const sendReviewComment = sendArtifactComment;
 
-export const retargetReviewToCurrent = (reviewId: number, expectedRevision: number) =>
-  invokeOperation('reviews.retarget', {
-    id: reviewId,
-    expected_revision: expectedRevision,
-  });
+/** Freeze every pending word into a new round. A no-op read when nothing is
+ *  pending; never gates on staleness. */
+export const submitReview = (reviewId: number, expectedRevision: number) =>
+  invokeOperation('reviews.submit', { id: reviewId, expected_revision: expectedRevision });
 
-export const retryReviewDelivery = (reviewId: number) =>
-  invokeOperation('reviews.retry_delivery', { id: reviewId });
-
-export const setReviewCommentResolution = (
-  reviewId: number,
-  commentId: number,
-  resolved: boolean,
-) =>
-  invokeOperation('reviews.comments.resolve', {
-    id: reviewId,
-    comment_id: commentId,
-    resolved,
-  });
+/** Reset one failed round and retry its delivery at once. */
+export const retryReviewRound = (reviewId: number, roundId: number) =>
+  invokeOperation('reviews.rounds.retry', { id: reviewId, round_id: roundId });
 
 /** Type a message into the session's agent pane and, by default, submit it with
  *  Enter to trigger a round (the same primitive the `loom` CLI's `send` wraps).
@@ -1033,6 +1093,35 @@ export const getUserInstructions = () => invokeOperation('preferences.instructio
 /** Replace the signed-in user's personal agent instructions; empty clears them. */
 export const setUserInstructions = (instructions: string) =>
   invokeOperation('preferences.instructions.set', { instructions });
+
+// --- Review preferences -----------------------------------------------------
+
+/** The diff layout preference key — split (side-by-side) or unified. */
+export const REVIEW_DIFF_LAYOUT_KEY = 'review.diff_layout';
+
+/** The operator-level review diff layout (`review.diff_layout`). */
+export type ReviewDiffLayout = 'split' | 'unified';
+
+// The review surface's spellings of the two preference operations above —
+// aliases, not a second `invokeOperation` call site to drift.
+export const getUserPreferences = getPreferences;
+export const patchUserPreferences = patchPreferences;
+
+/** The persisted diff layout choice, defaulting to `split`. A failed read
+ *  reads as the default so the toggle never blocks the diff. */
+export async function getReviewDiffLayout(): Promise<ReviewDiffLayout> {
+  try {
+    const { preferences } = await getUserPreferences();
+    const pref = preferences.find((p) => p.key === REVIEW_DIFF_LAYOUT_KEY);
+    return pref?.value === 'unified' ? 'unified' : 'split';
+  } catch {
+    return 'split';
+  }
+}
+
+/** Persist the split/unified choice; it applies to every file on every visit. */
+export const setReviewDiffLayout = (layout: ReviewDiffLayout) =>
+  patchUserPreferences({ [REVIEW_DIFF_LAYOUT_KEY]: layout });
 
 /** The GitHub App / sign-in config (secret withheld). */
 export const getGithubConfig = () => invokeOperation('auth.github_config.get', {});

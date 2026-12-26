@@ -357,6 +357,7 @@ pub async fn run_session(cmd: SessionCmd) -> Result<()> {
             let changes = client::default()?
                 .invoke::<sessions::changes::Op>(&sessions::changes::Input {
                     session: session.to_string(),
+                    scope: weaver_api::ChangeScopeDto::All,
                 })
                 .await?;
             println!("{}", serde_json::to_string_pretty(&changes)?);

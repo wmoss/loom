@@ -32,6 +32,7 @@ pub(crate) mod context;
 pub(crate) mod issue;
 pub(crate) mod messaging;
 pub(crate) mod permission;
+pub(crate) mod review;
 pub(crate) mod watch;
 
 // These stay hand-written rather than bound via `dispatch::bind` — see each
@@ -104,6 +105,7 @@ const ADAPTERS: &[&Adapter] = &[
     &messaging::ADAPTER,
     &permission::ADAPTER,
     &watch::ADAPTER,
+    &review::ADAPTER,
 ];
 
 fn adapters() -> impl Iterator<Item = &'static Adapter> {
@@ -1406,6 +1408,14 @@ mod tests {
             (
                 "loom/watches/state@v1",
                 "sha256:582d00d9cb42f724a9559e2ad080ac221a264fabd94dbed5e985f129655c1bb1",
+            ),
+            (
+                "loom/reviews/read@v1",
+                "sha256:095517261a6a41a7595463891e9876fcc57ea1902d3da3fb0868e58350b19af5",
+            ),
+            (
+                "loom/reviews/reply@v1",
+                "sha256:028051ddb1cfb07e56cd163a6ffcd394161db6117dcb9e7e6272644c534fd3db",
             ),
         ]
         .into_iter()

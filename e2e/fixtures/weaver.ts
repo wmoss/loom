@@ -1,5 +1,6 @@
 import { test as base, expect } from '@playwright/test';
 import { type ChildProcess, execFileSync, spawn } from 'child_process';
+import { createHash, randomBytes } from 'crypto';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { delimiter, join, resolve } from 'path';
@@ -219,6 +220,15 @@ export interface WeaverFixture {
     level: 'attention' | 'blocked',
     opts?: { note?: string; by?: string },
   ): Promise<void>;
+  /** Mint a session credential (a `kind = 'session'` api token bound to the
+   *  reviewed session) straight into the worker-private database, exactly the
+   *  row shape `loom` provisions for a real agent — so a test can act as the
+   *  reviewed session over the REST API. */
+  sessionToken(session: Session): string;
+  /** Post a review reply as the reviewed session (`reviews.comments.reply`
+   *  with SessionSelf rights): immediately visible, immutable, and reopening
+   *  a resolved thread. */
+  agentReply(session: Session, reviewId: number, commentId: number, body: string): Promise<unknown>;
 }
 
 /**
@@ -855,6 +865,52 @@ export const test = base.extend<{ weaver: WeaverFixture }, WorkerFixtures>({
           note: opts?.note,
           by: opts?.by ?? 'manual',
         });
+      },
+
+      sessionToken(session) {
+        // The same row `loom-policy`'s `stage_session_token` writes: a
+        // url-safe random secret, only its SHA-256 persisted, carrying an
+        // unrestricted session grant for this session + branch.
+        const plain = `loom_${randomBytes(32).toString('base64url')}`;
+        const hash = createHash('sha256').update(plain).digest('hex');
+        runPrivateSql(
+          childEnv.WEAVER_DB!,
+          `INSERT INTO api_tokens
+             (id, username, name, token_hash, prefix, kind, grant_json, subject, bound_session_id)
+           VALUES (
+             ${quoteSqlite(randomBytes(4).toString('hex'))},
+             ${quoteSqlite('loom-e2e-owner')},
+             ${quoteSqlite(`session ${session.id}`)},
+             ${quoteSqlite(hash)},
+             ${quoteSqlite(plain.slice(0, 12))},
+             'session',
+             ${quoteSqlite(
+               JSON.stringify({
+                 kind: 'session',
+                 session_id: session.id,
+                 branch_id: session.branch.id,
+               }),
+             )},
+             ${quoteSqlite(session.id)},
+             ${quoteSqlite(session.id)});`,
+        );
+        return plain;
+      },
+
+      async agentReply(session, reviewId, commentId, body) {
+        const token = fixture.sessionToken(session);
+        const res = await fetch(`${baseUrl}/api/reviews/comments/reply`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ id: reviewId, comment_id: commentId, body }),
+        });
+        if (!res.ok) {
+          throw new Error(`agent reply failed: ${res.status} ${await res.text()}`);
+        }
+        return await res.json();
       },
     };
 

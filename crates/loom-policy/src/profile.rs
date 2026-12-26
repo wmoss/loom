@@ -265,13 +265,12 @@ async fn validate_input(
             }
         }
     }
-    if protocol != "acp"
-        && (input.mcp_access.mode != "none"
-            || input
-                .allowed_tools
-                .iter()
-                .any(|rule| is_restricted_mcp_tool_set(rule)))
-    {
+    // The MCP snapshot is what a terminal launch cannot apply, so selecting
+    // groups requires the ACP protocol. Tool-set rules in `allowed_tools`
+    // are deliberately exempt: they expand to concrete tool rules that a
+    // non-ACP runtime simply ignores (and an ACP runtime honours), so a
+    // profile may carry them across a runtime switch.
+    if protocol != "acp" && input.mcp_access.mode != "none" {
         bail!("MCP access requires the ACP protocol");
     }
     if input.restricted
@@ -1090,6 +1089,47 @@ pub async fn deployment_managed_names(db: &Db) -> Result<Vec<String>> {
     .await?)
 }
 
+/// The reviewed-session capability every stock interactive profile carries:
+/// reading submitted reviews and replying to their threads, and nothing
+/// else — the `review` MCP adapter exports exactly these two tools, so a
+/// session can never create, edit, delete, resolve, or submit reviews.
+pub const REVIEW_READ_GRANT: &str = "loom/reviews/read@v1";
+pub const REVIEW_REPLY_GRANT: &str = "loom/reviews/reply@v1";
+
+/// Grant the default interactive profile its reviewed-session review
+/// capabilities, but only while it is pristine (revision 1, exactly as the
+/// migration seeded it) and resolves to the ACP protocol — MCP tool sets are
+/// meaningless to a terminal runtime and would fail profile validation on
+/// every later upsert. An operator who has edited the profile — including
+/// removing these grants — is never overridden; origin starters seeded after
+/// this step inherit the grants with the rest of the default profile.
+async fn seed_default_review_grants(db: &Db) -> Result<()> {
+    let Some(current) = get(db, DEFAULT_PROFILE).await? else {
+        return Ok(());
+    };
+    if current.revision != 1 || current.protocol != "acp" {
+        return Ok(());
+    }
+    let mut rules = current.allowed_tool_rules().unwrap_or_default();
+    let missing = [
+        REVIEW_READ_GRANT.to_string(),
+        REVIEW_REPLY_GRANT.to_string(),
+    ]
+    .into_iter()
+    .filter(|grant| !rules.contains(grant))
+    .collect::<Vec<_>>();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    rules.extend(missing);
+    let mut input = current.as_input()?;
+    input.allowed_tools = rules;
+    upsert(db, &input)
+        .await
+        .with_context(|| "granting the default profile its review capabilities")?;
+    Ok(())
+}
+
 /// Seed reviewed stock profile manifests only when no lifetime has ever existed
 /// under that name. Existing rows remain operator-editable, and an explicit
 /// tombstone is a durable opt-out rather than first-run absence.
@@ -1106,7 +1146,13 @@ pub async fn seed_stock_profiles(db: &Db) -> Result<()> {
     let mut default = get(db, DEFAULT_PROFILE)
         .await?
         .ok_or_else(|| anyhow!("default profile is unavailable while seeding origin starters"))?;
-    if default.revision == 1 && default.instructions.trim().is_empty() {
+    // While the profile is still pristine: reviewed-session review
+    // capabilities first, then instructions. `pristine` is captured before
+    // either step runs, because each upsert bumps the revision.
+    let pristine = default.revision == 1;
+    seed_default_review_grants(db).await?;
+    default = get(db, DEFAULT_PROFILE).await?.unwrap_or(default);
+    if pristine && default.instructions.trim().is_empty() {
         let mut input = default.as_input()?;
         input.instructions = DEFAULT_PROFILE_INSTRUCTIONS.trim().to_string();
         default = upsert(db, &input)
@@ -1267,6 +1313,59 @@ mod tests {
         assert!(upsert(&db, &input).await.is_err());
     }
 
+    /// Tool-set rules in `allowed_tools` are deliberately exempt from the
+    /// ACP requirement: they expand to concrete tool rules a terminal
+    /// runtime simply ignores, so a profile may carry them across a runtime
+    /// switch. A *restricted* profile enjoys no such exemption — restricted
+    /// demands the ACP protocol outright, tool-set rule or not.
+    #[tokio::test]
+    async fn tool_set_rules_validate_on_terminal_profiles_but_not_restricted_ones() {
+        let db = crate::db::connect_in_memory().await.unwrap();
+        let mut input = get(&db, DEFAULT_PROFILE)
+            .await
+            .unwrap()
+            .unwrap()
+            .as_input()
+            .unwrap();
+        input.protocol = "terminal".to_string();
+        input.mcp_access = weaver_api::McpAccess {
+            mode: "none".to_string(),
+            groups: Vec::new(),
+        };
+        input.allowed_tools = vec![REVIEW_READ_GRANT.to_string()];
+        let saved = upsert(&db, &input).await.unwrap();
+        assert_eq!(saved.protocol, "terminal");
+        assert_eq!(
+            saved.allowed_tool_rules().unwrap(),
+            vec![REVIEW_READ_GRANT.to_string()],
+            "a terminal (non-ACP) profile may carry a tool-set rule"
+        );
+
+        // The same tool-set rule on a restricted profile with a non-ACP
+        // protocol is refused: restricted requires the ACP protocol.
+        let mut restricted = input.clone();
+        restricted.restricted = true;
+        restricted.class = "automation".to_string();
+        restricted.strict = true;
+        restricted.env_clear = true;
+        restricted.mode = "default".to_string();
+        restricted.prelude = "none".to_string();
+        restricted.protocol = "terminal".to_string();
+        assert!(upsert(&db, &restricted).await.is_err());
+
+        // Control: the identical restricted profile on its declared ACP
+        // protocol validates, so the refusal above is the protocol, not the
+        // tool-set rule.
+        restricted.protocol = String::new();
+        let saved = upsert(&db, &restricted).await.unwrap();
+        assert_eq!(saved.protocol, "acp");
+        assert!(saved.restricted);
+        assert_eq!(
+            saved.allowed_tool_rules().unwrap(),
+            vec![REVIEW_READ_GRANT.to_string()]
+        );
+    }
+
     #[tokio::test]
     async fn github_credentials_are_scoped_by_profile_class() {
         let db = crate::db::connect_in_memory().await.unwrap();
@@ -1316,6 +1415,13 @@ mod tests {
         let db = crate::db::connect_in_memory().await.unwrap();
         let stock = get(&db, "github_comment").await.unwrap().unwrap();
         assert!(stock.restricted);
+        // The restricted work profile reviews GitHub comments and answers code
+        // reviews: its MCP groups select exactly the reviewed session's half
+        // of the review loop — read and reply, never edit or submit.
+        assert_eq!(
+            stock.mcp_access().unwrap().groups,
+            vec!["github".to_string(), "review".to_string()]
+        );
         let watch = get(&db, "watch").await.unwrap().unwrap();
         assert_eq!(watch.agent_kind, "codex");
         assert_eq!(watch.model, "gpt-5.6-sol");
@@ -1328,6 +1434,39 @@ mod tests {
             default.instructions,
             DEFAULT_PROFILE_INSTRUCTIONS.trim().to_string()
         );
+        // A pristine ACP default profile carries the reviewed-session review
+        // capabilities: read submitted reviews, reply to their threads, and
+        // nothing else.
+        let rules = default.allowed_tool_rules().unwrap();
+        assert!(rules.contains(&REVIEW_READ_GRANT.to_string()));
+        assert!(rules.contains(&REVIEW_REPLY_GRANT.to_string()));
+        // Re-seeding is a no-op, and an operator-edited profile is never
+        // re-granted after the operator removes them.
+        let revision = default.revision;
+        seed_stock_profiles(&db).await.unwrap();
+        assert_eq!(
+            get(&db, DEFAULT_PROFILE).await.unwrap().unwrap().revision,
+            revision
+        );
+        let mut input = get(&db, DEFAULT_PROFILE)
+            .await
+            .unwrap()
+            .unwrap()
+            .as_input()
+            .unwrap();
+        input
+            .allowed_tools
+            .retain(|rule| rule != REVIEW_READ_GRANT && rule != REVIEW_REPLY_GRANT);
+        let edited = upsert(&db, &input).await.unwrap();
+        seed_stock_profiles(&db).await.unwrap();
+        let after = get(&db, DEFAULT_PROFILE).await.unwrap().unwrap();
+        assert_eq!(after.revision, edited.revision);
+        assert!(after
+            .allowed_tool_rules()
+            .unwrap()
+            .iter()
+            .all(|rule| rule != REVIEW_READ_GRANT && rule != REVIEW_REPLY_GRANT));
+
         for (name, instructions) in [
             ("github", include_str!("../profiles/github/instructions.md")),
             ("slack", include_str!("../profiles/slack/instructions.md")),

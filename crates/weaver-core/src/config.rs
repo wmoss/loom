@@ -117,6 +117,12 @@ pub const DEFAULT_SESSION_MEMORY_MAX_GB: i64 = 8;
 /// the reaper's activity grace window.
 pub const DEFAULT_SESSION_IDLE_SUSPEND_SECS: i64 = 0;
 
+/// The layout the code review workspace renders file diffs in. `split` shows
+/// the old and new versions side by side; `unified` shows one column with
+/// deletion/addition prefixes. An operator-level preference applied to every
+/// file, remembered across visits.
+pub const DEFAULT_REVIEW_DIFF_LAYOUT: &str = "split";
+
 // ---------------------------------------------------------------------------
 // Setting registry
 // ---------------------------------------------------------------------------
@@ -509,6 +515,18 @@ pub const REGISTRY: &[SettingSpec] = &[
         default: "13",
         group: "Appearance",
         options: &[],
+    },
+    SettingSpec {
+        key: "review.diff_layout",
+        label: "Code review diff layout",
+        description: "How the code review workspace renders file diffs. `split` \
+            shows the old and new versions side by side; `unified` shows one \
+            column with deletion and addition prefixes. Applies to every file, \
+            and is remembered across visits.",
+        kind: SettingKind::Enum,
+        default: DEFAULT_REVIEW_DIFF_LAYOUT,
+        group: "Appearance",
+        options: &["split", "unified"],
     },
     SettingSpec {
         key: "workbench.status_filter",

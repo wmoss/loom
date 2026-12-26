@@ -67,8 +67,8 @@ A profile may name a branch artifact as its sessions' doc with `doc_artifact`
 (for example `doc`). It is the record of the work that people read and edit in
 the session, and the agent keeps it current. Once the agent writes it, the
 session gets a **Doc** tab that shows only that artifact, with its revisions,
-source editing, and comments. It also stays in **Review → Artifacts**. The
-session page opens on Doc when the doc exists as the page loads. A doc that the
+source editing, and comments. It also stays in the top-level **Artifacts**
+tab. The session page opens on Doc when the doc exists as the page loads. A doc that the
 agent writes while a person is on the page only adds the tab, so the person
 stays where they are.
 
@@ -93,7 +93,7 @@ the operation registry. Use `loom artifacts --help` for local syntax,
 `loom help artifacts` for the operation index, or `GET /api/operations` for the
 running server's machine-readable contract.
 
-Session **Review → Artifacts** lists branch and shared documents, renders a
+The session's top-level **Artifacts** tab lists branch and shared documents, renders a
 selected revision, and exposes source editing as a secondary mode. Saving an
 edit creates a new revision. `Show archived` in the list header includes retired
 documents, and an archived document's toolbar offers Restore instead of Edit.

@@ -51,12 +51,21 @@ const router = createRouter({
       component: SessionFile,
       props: true,
     },
-    // Artifacts is a tab *within* the session page (a kept-alive panel that can
-    // pop out beside the terminal), not a page of its own — so these resolve to
-    // the same SessionDetail instance and stay deep-linkable.
+    // Artifacts, Commits, and Code Review are tabs *within* the session page
+    // (kept-alive panels; Artifacts can pop out beside the terminal), not
+    // pages of their own — so these resolve to the same SessionDetail instance
+    // and stay deep-linkable. The Code Review tab carries its scope lens in
+    // the query (?scope=all | unstaged | commit:<sha>).
     { path: '/s/:id/artifacts', component: SessionDetail, props: true },
     { path: '/s/:id/artifacts/:name', component: SessionDetail, props: true },
-    { path: '/s/:id/changes', component: SessionDetail, props: true },
+    { path: '/s/:id/commits', component: SessionDetail, props: true },
+    { path: '/s/:id/review', component: SessionDetail, props: true },
+    // The old Changes path is the Code Review tab now; keep any query so a
+    // legacy link lands on the same lens.
+    {
+      path: '/s/:id/changes',
+      redirect: (to) => ({ path: `/s/${to.params.id}/review`, query: to.query }),
+    },
     { path: '/issues', component: Issues, meta: { title: 'Backlog' } },
     { path: '/channels', component: Channels, meta: { title: 'Channels' } },
     { path: '/channels/:id', component: Channels, props: true, meta: { title: 'Channels' } },

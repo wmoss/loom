@@ -78,7 +78,9 @@ test('a doc session gets a Doc tab that shows only its doc, and opens on it once
   await expect(page.locator('[data-artifact]')).toHaveCount(0);
   await expect(page.getByTestId('artifact-delete')).toHaveCount(0);
 
-  await tabs.locator('[data-tab="review"]').click();
+  // The top-level Artifacts tab lists the branch's artifacts; the Doc tab
+  // shows only the profile's doc.
+  await tabs.locator('[data-tab="artifacts"]').click();
   await expect(page).toHaveURL(new RegExp(`/s/${session.id}/artifacts`));
   await expect(page.locator('[data-artifact="progress"]')).toBeVisible();
 

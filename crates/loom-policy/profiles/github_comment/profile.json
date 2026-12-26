@@ -20,6 +20,6 @@
   ],
   "mcp_access": {
     "mode": "groups",
-    "groups": ["github"]
+    "groups": ["github", "review"]
   }
 }
