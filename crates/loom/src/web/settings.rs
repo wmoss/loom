@@ -22,6 +22,7 @@ const PERSONAL_PREFERENCE_KEYS: &[&str] = &[
     "workbench.attention_filter",
     "workbench.creator_filter",
     "workbench.sort",
+    "launch.after",
 ];
 
 // ---------------------------------------------------------------------------

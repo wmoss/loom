@@ -218,6 +218,7 @@ impl Env {
             trigger,
             acp: loom::acp::AcpRegistry::new(),
             launch_gate: loom::launch_gate::RepoLaunchGate::default(),
+            live_launches: Default::default(),
         };
         tokio::spawn(server::serve(state, listener));
 
