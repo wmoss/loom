@@ -13,6 +13,7 @@ import {
 import { getSession, getSessionConversation, sendMessage } from '../api';
 import type { TranscriptLog, TranscriptBlock, Session } from '../types';
 import { canSend, conversationState, effectiveAttention, TONE_TEXT } from '../lib/sessionState';
+import { composerEnterSubmits, useCoarsePointer } from '../lib/composerEnter';
 import { draftStorage, restoreDraft, saveDraft } from '../lib/composerDraft';
 import { useFollowFoot } from '../lib/followFoot';
 import { openSessionEvents, type SessionEventsHandle } from '../lib/sessionEvents';
@@ -214,6 +215,15 @@ const sendError = ref('');
 const composerVisible = computed(
   () => canSend(props.session) && (state.value === 'ready' || state.value === 'empty'),
 );
+
+// Enter policy: see composerEnter.
+const coarsePointer = useCoarsePointer();
+function onComposerKeydown(e: KeyboardEvent) {
+  if (composerEnterSubmits(e, coarsePointer.value)) {
+    e.preventDefault();
+    submitPrompt();
+  }
+}
 
 async function submitPrompt() {
   // Trim only to decide emptiness — send the raw draft so intentional leading
@@ -806,10 +816,14 @@ const groupHasError = (g: ToolGroup) => g.items.some((it) => it.result?.is_error
           v-model="draft"
           rows="2"
           :disabled="sending"
-          placeholder="Send a message to the agent…  (Enter to send, Shift+Enter for a newline)"
+          :placeholder="
+            coarsePointer
+              ? 'Send a message to the agent…  (Return for a new line, Send to send)'
+              : 'Send a message to the agent…  (Enter to send, Shift+Enter for a newline)'
+          "
           data-testid="composer-input"
           class="max-h-40 w-full flex-1 resize-y rounded bg-input px-2.5 py-2 text-base outline-none focus:ring-1 ring-accent sm:text-sm"
-          @keydown.enter.exact.prevent="submitPrompt"
+          @keydown="onComposerKeydown"
         ></textarea>
         <button
           type="submit"
