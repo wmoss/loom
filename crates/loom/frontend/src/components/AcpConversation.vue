@@ -134,6 +134,7 @@ const emptyMetadata = (): AcpMetadata => ({
   config_options: [],
   modes: [],
   steering_supported: false,
+  prompt_queueing_supported: false,
 });
 const metadata = ref<AcpMetadata>(emptyMetadata());
 
@@ -146,6 +147,7 @@ const decodeMetadata = (view: AcpMetadataView): AcpMetadata => ({
   config_options: view.config_options as AcpConfigOption[],
   modes: view.modes as AcpMode[],
   steering_supported: view.steering_supported,
+  prompt_queueing_supported: view.prompt_queueing_supported,
 });
 
 // The live mode, seeded from the session and advanced by `mode_change` blocks or
@@ -1794,11 +1796,30 @@ function durationLabel(seconds: number): string {
   const s = seconds % 60;
   return `${m}:${String(s).padStart(2, '0')}`;
 }
+/** Classify a delivering input by how the adapter takes it. A plain
+ * `session/prompt` is the adapter's native queue when it advertises one
+ * (Claude), and steering into the live turn when it does not (Antigravity) —
+ * the wire method alone cannot tell the two apart. */
+type DeliveringClass = 'native-queue' | 'steering' | 'sending';
+function deliveringClass(input: QueuedInputView): DeliveringClass {
+  if (input.input_method === 'session/prompt' && metadata.value.prompt_queueing_supported) {
+    return 'native-queue';
+  }
+  if (input.input_method === 'session/prompt' || input.input_method === '_session/steering') {
+    return 'steering';
+  }
+  return 'sending';
+}
 function inputTimeoutLabel(input: QueuedInputView): string {
   if (input.state === 'delivering') {
-    if (input.input_method === 'session/prompt') return 'Waiting for current turn to finish';
-    if (input.input_method === '_session/steering') return 'Waiting for agent acknowledgement';
-    return 'Starting next turn';
+    switch (deliveringClass(input)) {
+      case 'native-queue':
+        return 'Waiting for current turn to finish';
+      case 'steering':
+        return 'Waiting for agent acknowledgement';
+      default:
+        return 'Starting next turn';
+    }
   }
   const deadline = timeOf(input.interrupt_at ?? undefined);
   if (deadline == null) return 'Next turn';
@@ -2319,9 +2340,9 @@ async function goToActivity(target: {
                 >
                   {{
                     input.state === 'delivering'
-                      ? input.input_method === 'session/prompt'
+                      ? deliveringClass(input) === 'native-queue'
                         ? 'queueing in agent'
-                        : input.input_method === '_session/steering'
+                        : deliveringClass(input) === 'steering'
                           ? 'steering'
                           : 'sending'
                       : input.editable

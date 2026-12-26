@@ -432,6 +432,7 @@ export interface AcpMetadata {
   config_options: AcpConfigOption[];
   modes: AcpMode[];
   steering_supported: boolean;
+  prompt_queueing_supported: boolean;
 }
 
 // --- `sessions.chat.stream` SSE frames -------------------------------------
